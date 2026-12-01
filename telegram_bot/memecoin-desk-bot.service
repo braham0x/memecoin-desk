@@ -1,0 +1,27 @@
+# Memecoin Desk Telegram bot — systemd user service (NOT USABLE on this VM).
+#
+# This VM has no systemd user bus ("Failed to connect to bus"), so a
+# user service cannot run here. The durable route on this VM is the
+# background process started by telegram_bot/run-bot.sh plus the cron
+# watchdog telegram_bot/watchdog.sh (every 5 min, restarts the bot if
+# it is missing). Keep this file as a reference for a host that does
+# have a systemd user bus.
+#
+# No token or secret is stored in this file. The bot gets its
+# credential from the Secure Vault (custom.telegram) via authd, and the
+# whitelisted chat id from TELEGRAM_ALLOWED_CHAT_ID or
+# telegram_bot/allowed_chat_id.
+[Unit]
+Description=Memecoin Desk Telegram bot (paper mode only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hatch/workspace/memecoin-desk
+ExecStart=/home/hatch/workspace/memecoin-desk/telegram_bot/run-bot.sh
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

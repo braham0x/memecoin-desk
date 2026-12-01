@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+# Runtime state (paper/demo data, logs)
+state/desk.db
+state/logs/
+# Telegram bot runtime files
+telegram_bot/bot.log
+telegram_bot/.last_run
+telegram_bot/bot.py.bak
+# Secrets — never commit
+.env
+*.key
+*.pem
+# OS
+.DS_Store

@@ -1,0 +1,68 @@
+# Memecoin Desk — configuration
+# Every tunable lives here. No secrets in this file. Ever.
+# API keys come ONLY from environment variables (see llm/client.py).
+
+mode:
+  # PAPER / SIMULATION ONLY. Real execution is not implemented in this repo.
+  # "paper" is the only supported value. Any other value aborts startup.
+  paper: true
+  # real_execution_enabled must stay false. There is no real-execution code path
+  # in this project; flipping this cannot enable live trading.
+  real_execution_enabled: false
+
+brain:
+  # NOTE: "Gemini 4 Neon" is not a verified public model ID as of Nov 2026,
+  # so the model is a config value. Tested 2026-11-30 with Braham's key:
+  # gemini-2.5-flash returns 404 ("no longer available"), gemini-3.5-flash
+  # works. Swap this to any Gemini model ID you have access to.
+  provider: gemini
+  model: gemini-3.5-flash
+  # API key is read ONLY from env var GEMINI_API_KEY. Never put it here.
+  # If the key is absent or the google-genai SDK is not installed,
+  # the desk runs in mock/offline LLM mode (deterministic, rule-based).
+  mock_mode: false          # live brain: key from GEMINI_API_KEY env (see run-live.sh)
+
+trading:
+  max_position_size_usd: 500
+  take_profit_multiple: 3.0        # Risk Manager takes 50% off at 3x
+  take_profit_fraction: 0.5
+  trailing_stop_pct: 0.20          # 20% trailing stop on the remaining half
+  stop_loss_pct: 0.50              # cut if price falls 50% from entry (hard cut)
+  max_open_positions: 5
+  min_liquidity_usd: 20000         # Rug Checker: DEAD below this
+  max_top_holder_pct: 0.20         # Rug Checker: DEAD if top holder > 20%
+  max_deployer_pct: 0.10           # Rug Checker: DEAD if deployer holds > 10%
+  max_risk_score: 60               # Rug Checker: DEAD if risk_score > 60
+  min_whale_score: 3               # Sniper: needs Whale Watcher score >= 3
+  strict_lp_lock: true             # if LP lock cannot be verified, treat as DEAD
+
+schedule:
+  # All times are local (Africa/Lagos by default). Orchestrator runs them in order.
+  scout: "06:00"
+  rug_checker: "07:00"
+  whale_watcher: "09:00"
+  sniper: "11:00"
+  risk_manager: "13:00"
+  analyst: "00:00"
+
+chains:
+  primary: solana
+  solana_rpc_url: "https://api.mainnet-beta.solana.com"
+  # Optional: set HELIUS_API_KEY env var for richer metadata; public RPC works without it.
+  dexscreener_api_base: "https://api.dexscreener.com/latest/dex"
+  jupiter_price_api: "https://price.jup.ag/v6/price"
+
+smart_wallets:
+  # Known smart-money wallets to track. Empty by default — add addresses here.
+  # These are PUBLIC on-chain addresses, never private keys.
+  watchlist: []
+  # e.g. "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
+
+paths:
+  state_db: "state/desk.db"
+  daily_logs_dir: "state/logs"
+  rules_file: "rules/AGENTS.md"
+
+logging:
+  level: INFO
+  log_every_decision: true
