@@ -3,12 +3,37 @@
 # API keys come ONLY from environment variables (see llm/client.py).
 
 mode:
-  # PAPER / SIMULATION ONLY. Real execution is not implemented in this repo.
-  # "paper" is the only supported value. Any other value aborts startup.
+  # PAPER / SIMULATION by default. mode.paper must stay true.
+  # Real trading is armed ONLY through the execution: section below —
+  # mode.real_execution_enabled is a legacy flag that always aborts.
   paper: true
-  # real_execution_enabled must stay false. There is no real-execution code path
-  # in this project; flipping this cannot enable live trading.
   real_execution_enabled: false
+
+execution:
+  # Real Jupiter execution on Solana. Default: OFF (paper/dry-run only).
+  #   enabled: false  -> PaperTrader; nothing ever touches the chain.
+  #   enabled: true, dry_run: true  -> RealTrader in dry-run: quotes and
+  #     logs what WOULD be bought/sold, records paper positions, never
+  #     signs or sends anything.
+  #   enabled: true, dry_run: false -> LIVE. Requires the wallet key
+  #     file below to exist AND the wallet to be funded with SOL.
+  #     The desk will then buy/sell for real. Start small; memecoins
+  #     can go to zero and a hot wallet is less safe than a hardware one.
+  enabled: false
+  dry_run: true
+  # Hot wallet key file (Solana CLI format, 0600). Created once with:
+  #   .venv/bin/python scripts/generate_wallet.py
+  # Override with env var MEMECOIN_SOLANA_KEY_FILE. The secret is read
+  # ONLY from this file, held in memory for signing, never logged.
+  wallet_key_file: "~/.config/memecoin-desk/solana-key.json"
+  # Jupiter Swap API v1 (free, no key). Old quote-api.jup.ag / price.jup.ag
+  # hosts are unreachable from this VM — do not switch back without testing.
+  jupiter_quote_api: "https://api.jup.ag/swap/v1"
+  slippage_bps: 100            # 1% slippage sent to Jupiter per swap
+  max_price_impact_pct: 5.0    # refuse the trade if the quote moves more
+  priority_fee_lamports: 5000  # per-transaction priority fee
+  min_sol_reserve_sol: 0.005   # SOL always left untouched (fees + ATA rent)
+  confirm_timeout_secs: 60     # how long to wait for on-chain confirmation
 
 brain:
   # NOTE: "Gemini 4 Neon" is not a verified public model ID as of Nov 2026,
@@ -50,7 +75,7 @@ chains:
   solana_rpc_url: "https://api.mainnet-beta.solana.com"
   # Optional: set HELIUS_API_KEY env var for richer metadata; public RPC works without it.
   dexscreener_api_base: "https://api.dexscreener.com/latest/dex"
-  jupiter_price_api: "https://price.jup.ag/v6/price"
+  jupiter_price_api: "https://api.jup.ag/price/v3"
 
 smart_wallets:
   # Known smart-money wallets to track. Empty by default — add addresses here.

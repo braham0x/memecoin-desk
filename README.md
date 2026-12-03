@@ -7,13 +7,12 @@ veto power. **Paper / simulation mode only.**
 
 > ⚠️ **WARNING — READ FIRST**
 > Memecoin trading is **extremely high risk. Most tokens go to zero.**
-> This system is for **research and paper trading**. Past results
+> This system is for **research and paper trading by default**. Past results
 > (e.g. "$500 → $48k") are **not typical and are not guaranteed**.
-> **Never share private keys or seed phrases.** Test thoroughly before
-> any real capital is considered — and real capital requires a separate,
-> audited execution path, a hardware wallet or restricted hot wallet,
-> and explicit human approval. There is **no real-trading code** in
-> this project on purpose.
+> **Never share private keys or seed phrases.** Real execution exists
+> behind an explicit opt-in flag (`execution.enabled` in config.yaml)
+> and is OFF by default — see "Real execution" below. Never fund the
+> hot wallet with more than you are willing to lose.
 
 ## Architecture
 
@@ -24,7 +23,8 @@ config.yaml               all tunables (size, schedule, thresholds, model)
 agents/                   Scout, RugChecker, WhaleWatcher, Sniper,
                           RiskManager, Analyst (+ base + JSON schemas)
 tools/                    DexScreener, Solana RPC, Jupiter prices,
-                          smart-wallet tracking, paper trading
+                          smart-wallet tracking, paper trading,
+                          real execution (Jupiter swaps, off by default)
 llm/                      pluggable brain client (Gemini or mock/offline)
 state/                    SQLite (positions, trades, decisions) + JSON logs
 dashboard.py              CLI status view
@@ -105,8 +105,10 @@ API calls at all.
 ## Telegram bot
 
 Use the desk from Telegram — see `telegram_bot/README.md`. Paper mode
-only: `/status`, `/run` (one paper run per 30 min), `/watchlist`,
-`/decisions`, `/help`. Bot: @ShikamaruInoueBot ("Naruto"). The token
+by default: `/status`, `/run` (one paper run per 30 min), `/watchlist`,
+`/decisions`, `/help`. NOTE: `/run` follows the desk's configured
+execution mode — if `execution.enabled` is ever turned on, a Telegram
+`/run` can place real trades, so keep it off unless you mean it. Bot: @ShikamaruInoueBot ("Naruto"). The token
 lives in the Secure Vault only (connection custom.telegram); the bot
 fetches an authd surrogate at startup, so no token is ever in a file,
 env var, or chat. The whitelisted chat id comes from
@@ -123,6 +125,38 @@ user services do not work on this VM (no user bus).
 - `state/logs/YYYY-MM-DD.jsonl` — every decision, timestamped.
 - `state/logs/YYYY-MM-DD-summary.json` — Analyst's daily report.
 
+## Real execution (opt-in, OFF by default)
+
+`tools/real_trade.py` (RealTrader) swaps SOL <-> tokens on Solana via
+the **Jupiter Swap API v1** (free, no key): quote -> build swap ->
+sign locally -> verify the signature -> send via Solana RPC -> poll
+until confirmed. It enforces every desk rule as a hard gate: Rug
+Checker veto re-checked immediately before any buy, $500 cap, max 5
+positions, balance gate (never trades more SOL than the wallet holds),
+slippage cap + price-impact rejection, fail-closed on any failure.
+
+Enable it in three steps:
+
+```bash
+# 1. Create the hot wallet (prints ONLY the public key; secret stays
+#    in ~/.config/memecoin-desk/solana-key.json, 0600, never logged).
+.venv/bin/python scripts/generate_wallet.py
+
+# 2. Fund it: send SOL to the printed address from your own wallet.
+#    The desk needs trade size + ~0.005 SOL reserve for fees. Start small.
+#    Check the balance any time with: ./run-live.sh status
+
+# 3. Arm it in config.yaml — first dry-run, then live:
+#    execution.enabled: true   (dry_run stays true: quotes + logs only)
+#    execution.enabled: true + execution.dry_run: false  (LIVE — real SOL moves)
+```
+
+With `enabled: false` (default) the desk runs exactly as before on
+PaperTrader and nothing ever touches the chain. Every real-trade
+attempt — dry-run or live, success or refusal — is logged to the
+decisions table and the daily JSON log with timestamp, token, amount,
+and tx signature when live.
+
 ## Tests
 
 ```bash
@@ -131,7 +165,10 @@ python -m unittest discover -s tests -v
 
 Covers: the veto path (Sniper refuses a DEAD token even with a perfect
 whale score), schema validation rejecting bad output, Risk Manager
-taking 50% at 3x, and the paper trader's hard cap.
+taking 50% at 3x, and the paper trader's hard cap. `tests/test_real_trade.py`
+covers the real executor with mocked Jupiter/RPC: live buy/sell, slippage
+rejection, veto blocking a real buy, dry-run never touching the chain,
+insufficient-balance refusal, and the hard cap.
 
 ## Known stubs / limitations (honest)
 
@@ -147,5 +184,10 @@ taking 50% at 3x, and the paper trader's hard cap.
   one it is reported as unknown, not invented.
 - **Live mode** uses public Solana RPC, which can be slow or
   rate-limited; a paid RPC (e.g. Helius) is recommended for real use.
-- **No real execution exists** in this repo by design. Adding it would
-  require a separate audited signer service — out of scope here.
+- **Real execution is new (2026-12-03) and unaudited**: Jupiter quote/
+  swap endpoints were verified live from this VM (api.jup.ag v1/v3 —
+  the old quote-api.jup.ag and price.jup.ag hosts are unreachable
+  here), the local sign-and-verify path was verified against a real
+  Jupiter swap transaction, and unit tests cover the gates with mocked
+  APIs. No real trade has ever been executed. Start in dry-run, fund
+  small, and watch the first live trades closely.

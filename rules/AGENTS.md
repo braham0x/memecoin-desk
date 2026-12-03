@@ -4,10 +4,20 @@
 # When in doubt, FAIL CLOSED: SKIP or DEAD, never guess.
 
 ## 0. Mode
-- PAPER / SIMULATION MODE ONLY. No real money, no real transactions.
+- PAPER / SIMULATION MODE by default. No real money, no real transactions.
+- Real execution exists ONLY in tools/real_trade.py (RealTrader, Jupiter
+  swaps on Solana) and is OFF by default. It is armed ONLY by
+  `execution.enabled: true` in config.yaml, and even then it stays in
+  dry-run (quote + log only, never signs) until `execution.dry_run`
+  is set to false AND a funded wallet key file exists.
 - Private keys and seed phrases NEVER enter any prompt, log, config, or
-  model context. Execution happens only through the paper-trade module.
-- There is no real-execution code path in this project.
+  model context. The hot wallet key lives ONLY in its key file
+  (~/.config/memecoin-desk/solana-key.json, 0600) and is loaded into
+  memory solely to sign a transaction. Only the public key (wallet
+  address) may appear in logs.
+- A live trade still obeys every rule below: the veto, the $500 cap,
+  the 3x/50% take-profit, the -50% hard cut, the 20% trailing stop,
+  and fail-closed on any missing data or failed quote.
 
 ## 1. The Veto (absolute)
 - Rug Checker has absolute veto power. If Rug Checker marks a token DEAD,
@@ -55,8 +65,9 @@
 
 ## 7. Safety
 - Memecoin trading is extremely high risk. Most tokens go to zero.
-- This system is for research and paper trading. Past results
+- This system is for research and paper trading by default. Past results
   (e.g. "$500 → $48k") are not typical and are not guaranteed.
-- Test thoroughly before any real capital is considered — and real
-  capital requires a separate, audited execution path, a hardware
-  wallet or restricted hot wallet, and explicit human approval.
+- Live trading requires the explicit `execution.enabled` flag, a funded
+  hot wallet, and a human decision to fund it. Never fund more than you
+  are willing to lose; a hot wallet key on this machine is less safe
+  than a hardware wallet. Test thoroughly in dry-run first.

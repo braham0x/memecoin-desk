@@ -1,6 +1,12 @@
 """Jupiter price feed — free price API, no key required.
 
-GET /price?ids=<mint1,mint2,...>  -> {"data": {mint: {"price": ...}}}
+GET {base}?ids=<mint1,mint2,...>
+  - Price API v3 (api.jup.ag/price/v3): {"data": {mint: {"usdPrice": ...}}}
+    (older v6 shape {"data": {mint: {"price": ...}}} is accepted as fallback)
+
+NOTE (2026-12-03): the old price.jup.ag host is unreachable from this VM,
+so the default base is the api.jup.ag v3 endpoint. The v3 response wraps
+prices under "data" with a "usdPrice" field.
 """
 from __future__ import annotations
 
@@ -13,6 +19,18 @@ logger = logging.getLogger(__name__)
 TIMEOUT = 15
 
 
+def _extract_price(entry: dict | None) -> float | None:
+    if not entry:
+        return None
+    for key in ("usdPrice", "price"):
+        if entry.get(key) is not None:
+            try:
+                return float(entry[key])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 class JupiterPrice:
     def __init__(self, base_url: str):
         self.base = base_url.rstrip("/")
@@ -22,11 +40,13 @@ class JupiterPrice:
         try:
             r = requests.get(f"{self.base}?ids={mint}", timeout=TIMEOUT)
             r.raise_for_status()
-            data = r.json().get("data", {})
-            entry = data.get(mint)
-            if not entry or entry.get("price") is None:
+            body = r.json()
+            # v3 returns mints at the top level; v6 nests them under "data".
+            data = body.get("data", body) if isinstance(body, dict) else {}
+            price = _extract_price(data.get(mint))
+            if price is None:
                 return False, None
-            return True, float(entry["price"])
+            return True, price
         except (requests.RequestException, ValueError, TypeError) as exc:
             logger.warning("Jupiter price fetch failed for %s (%s)", mint, exc)
             return False, None
@@ -39,14 +59,10 @@ class JupiterPrice:
         try:
             r = requests.get(f"{self.base}?ids={','.join(mints)}", timeout=TIMEOUT)
             r.raise_for_status()
-            data = r.json().get("data", {})
+            body = r.json()
+            data = body.get("data", body) if isinstance(body, dict) else {}
             for m in mints:
-                entry = data.get(m)
-                if entry and entry.get("price") is not None:
-                    try:
-                        out[m] = float(entry["price"])
-                    except (TypeError, ValueError):
-                        out[m] = None
+                out[m] = _extract_price(data.get(m))
         except (requests.RequestException, ValueError) as exc:
             logger.warning("Jupiter batch price fetch failed (%s)", exc)
         return out

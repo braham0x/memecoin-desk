@@ -1,4 +1,4 @@
-"""Sniper (11:00) — paper buy ONLY on vetted tokens.
+"""Sniper (11:00) — buy ONLY on vetted tokens.
 
 Gates, in order (any failure -> SKIP, never BUY):
   1. Rug Checker report for this token, TODAY, must exist and be CLEAN.
@@ -7,11 +7,13 @@ Gates, in order (any failure -> SKIP, never BUY):
   2. Whale Watcher score >= config min_whale_score.
   3. A live price must be available (Jupiter or DexScreener).
   4. Size is capped at config max_position_size_usd (hard cap, enforced
-     again inside the paper trader).
+     again inside the trader).
   5. No duplicate position; max open positions respected.
 
-A BUY executes through the paper trader only and returns a PAPER tx id.
-There is no live-trading code path anywhere in this module.
+A BUY executes through the configured trader: PaperTrader by default,
+or RealTrader (Jupiter swaps on Solana) when execution.enabled is set
+in config.yaml. RealTrader re-checks the veto itself before any live
+buy. With execution off, nothing ever touches the chain.
 """
 from __future__ import annotations
 
@@ -86,12 +88,14 @@ class Sniper(AgentBase):
         if not ok_v or out.get("action") != "BUY":
             return skip(f"output invalid or not a BUY ({errors}); fail closed")
 
-        # Execute (paper only). The trader re-enforces the cap.
+        # Execute. The trader re-enforces the cap (paper) or the full live
+        # gate set (real execution, including a veto re-check).
         result = self.trader.execute_buy(token, symbol, address,
                                          float(price), size, out["reason"])
         if not result.get("ok"):
-            return skip(f"paper trade rejected: {result.get('error')}")
+            return skip(f"trade rejected: {result.get('error')}")
         out["tx"] = result["tx"]
+        mode = result.get("mode", "paper")
         self.log_decision(token, "BUY",
-                          f"paper buy ${size} @ ${price} tx={result['tx']}")
+                          f"{mode} buy ${size} @ ${price} tx={result['tx']}")
         return out

@@ -6,6 +6,7 @@ venv/
 # Runtime state (paper/demo data, logs)
 state/desk.db
 state/logs/
+state/backup-*/
 # Telegram bot runtime files
 telegram_bot/bot.log
 telegram_bot/.last_run

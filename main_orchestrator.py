@@ -21,8 +21,15 @@ Usage:
       Run a single agent (live tools unless --demo-day).
 
 Safety gates at startup:
-  - mode.paper must be true and mode.real_execution_enabled must be false,
-    otherwise the process aborts before doing anything.
+  - mode.paper must be true and mode.real_execution_enabled must be false
+    (legacy flag with no execution path), otherwise the process aborts.
+  - Real execution is armed ONLY via config execution.enabled. When it is
+    on, Sniper/RiskManager trade through tools.RealTrader (Jupiter swaps
+    on Solana); when off, they trade through PaperTrader as before.
+    With execution.enabled + dry_run (default), RealTrader quotes and
+    logs the would-be trade and never signs or sends anything. Live
+    mode (dry_run: false) requires a wallet key file and a funded
+    wallet; RealTrader refuses to start without the key file.
   - rules/AGENTS.md must load (each agent loads it again itself).
 """
 from __future__ import annotations
@@ -41,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from agents import Analyst, RiskManager, RugChecker, Scout, Sniper, WhaleWatcher  # noqa: E402
 from llm.client import BrainClient  # noqa: E402
 from state.store import Store  # noqa: E402
-from tools import DexScreener, JupiterPrice, PaperTrader, SmartWalletTracker, SolanaRPC  # noqa: E402
+from tools import DexScreener, JupiterPrice, PaperTrader, RealTrader, SmartWalletTracker, SolanaRPC  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("orchestrator")
@@ -111,7 +118,22 @@ class Desk:
         dex = DexScreener(self.config["chains"]["dexscreener_api_base"])
         prices = JupiterPrice(self.config["chains"]["jupiter_price_api"])
         tracker = SmartWalletTracker(rpc, prices, self.config["smart_wallets"]["watchlist"])
-        trader = PaperTrader(self.store, self.config)
+        ex = self.config.get("execution", {}) or {}
+        if ex.get("enabled"):
+            # Real execution armed. RealTrader raises at construction if
+            # live mode is requested without a wallet key file.
+            trader = RealTrader(self.store, self.config, rpc, prices)
+            self.execution_mode = "dry_run" if trader.dry_run else "LIVE"
+            self.real_trader = trader
+            logger.warning("EXECUTION %s: %s", self.execution_mode,
+                           "dry-run — quotes only, nothing sent to chain"
+                           if trader.dry_run else
+                           "LIVE TRADING ARMED — real SOL will move")
+        else:
+            trader = PaperTrader(self.store, self.config)
+            self.execution_mode = "paper"
+            self.real_trader = None
+            logger.info("Safety gate passed: PAPER MODE ONLY, no real execution.")
         kw = {"config": self.config, "store": self.store, "llm": self.llm,
               "rules_path": rules}
         self.scout = Scout(dex=dex, **kw)
@@ -126,9 +148,9 @@ class Desk:
         if not mode.get("paper", True):
             raise SystemExit("ABORT: mode.paper must be true. Real trading is not supported.")
         if mode.get("real_execution_enabled"):
-            raise SystemExit("ABORT: real_execution_enabled is true, but no real-execution "
-                             "path exists in this project.")
-        logger.info("Safety gate passed: PAPER MODE ONLY, no real execution.")
+            raise SystemExit("ABORT: mode.real_execution_enabled is a legacy flag with no "
+                             "execution path. Use execution.enabled in config.yaml instead.")
+        logger.info("Safety gate passed: mode.paper=true, legacy flag off.")
 
     # ------------------------------------------------------------ full day
     def run_day(self, date: str, demo: bool = False) -> dict:
@@ -200,8 +222,14 @@ def cmd_status(desk: Desk, date: str) -> None:
     positions = desk.store.get_open_positions()
     pnl = desk.store.realised_pnl_usd()
     decisions = desk.store.decisions_for_day(date)
-    print(f"\n=== Memecoin Desk — {date} (PAPER MODE) ===")
-    print(f"Realised P&L (paper, all time): ${pnl:,.2f}")
+    mode = getattr(desk, "execution_mode", "paper")
+    print(f"\n=== Memecoin Desk — {date} (mode: {mode}) ===")
+    if getattr(desk, "real_trader", None) is not None:
+        addr = desk.real_trader.get_wallet_address()
+        bal = desk.real_trader.wallet_balance_sol()
+        print(f"Wallet: {addr or '(no key file)'}"
+              + (f" — balance {bal:.4f} SOL" if bal is not None else " — balance unknown"))
+    print(f"Realised P&L (all time): ${pnl:,.2f}")
     print(f"\nOpen positions ({len(positions)}):")
     if not positions:
         print("  (none)")

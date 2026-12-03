@@ -206,6 +206,37 @@ class SolanaRPC:
                 "reason": "LP top holder is not a known locker; lock status unverified"}
 
     # --------------------------------------------------------- wallet checks
+    def get_balance(self, pubkey: str) -> tuple[bool, int | None]:
+        """SOL balance in lamports, or (False, None) on failure."""
+        ok, res = self._call("getBalance", [pubkey])
+        if not ok:
+            return False, None
+        try:
+            return True, int((res or {}).get("value"))
+        except (TypeError, ValueError):
+            return False, None
+
+    def send_transaction(self, signed_b64: str) -> tuple[bool, str | None]:
+        """Send a base64-encoded signed transaction. Returns
+        (True, signature) or (False, error message)."""
+        ok, res = self._call("sendTransaction", [signed_b64, {
+            "encoding": "base64", "skipPreflight": False,
+            "preflightCommitment": "confirmed", "maxRetries": 3}])
+        if not ok:
+            err = res.get("error") if isinstance(res, dict) else str(res)
+            return False, str(err)
+        if not isinstance(res, str):
+            return False, f"unexpected sendTransaction result: {res!r}"
+        return True, res
+
+    def get_signature_statuses(self, signatures: list[str]) -> tuple[bool, list | None]:
+        """Confirmation status per signature (None entry = not found yet)."""
+        ok, res = self._call("getSignatureStatuses",
+                             [signatures, {"searchTransactionHistory": False}])
+        if not ok:
+            return False, None
+        return True, (res or {}).get("value")
+
     def wallet_holds_token(self, wallet: str, mint: str) -> tuple[bool, float]:
         """UI amount of `mint` held by `wallet` (0.0 if none)."""
         ok, res = self._call("getTokenAccountsByOwner", [

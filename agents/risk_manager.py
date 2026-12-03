@@ -7,7 +7,8 @@ Rules (all in code, from config):
   - Hard cut: exit fully if price falls 50% from entry.
   - HOLD otherwise.
 
-Executes sells through the paper trader only. If a price feed fails for
+Executes sells through the configured trader (PaperTrader by default,
+RealTrader when execution.enabled). If a price feed fails for
 a position, the action is HOLD with a reason — never an exit on missing
 data (an exit on a stale price could be wrong in either direction, and
 the next run re-checks).
