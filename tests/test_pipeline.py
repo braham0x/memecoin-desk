@@ -19,6 +19,7 @@ from agents.risk_manager import RiskManager
 from agents.rug_checker import RugChecker
 from agents.schemas import validate_rug_checker, validate_sniper
 from agents.sniper import Sniper
+from tools.dexscreener import DexScreener
 from llm.client import BrainClient
 from main_orchestrator import DEMO_LAUNCHES, DEMO_PRICES, DEMO_RUG, DEMO_WHALES, Desk
 from state.store import Store
@@ -127,6 +128,92 @@ class TestPaperTrader(DeskTestBase):
         self.assertFalse(res["ok"])
 
 
+class TestIdentity(DeskTestBase):
+    """Two different mints can share a symbol. Verdicts, whale scores
+    and sniper handoffs must be keyed by mint address, never by symbol.
+
+    Regression test for 2026-12-09: two tokens both called "Retail"
+    were scanned; the CLEAN one (risk 0) had its verdict overwritten
+    by the DEAD one (liquidity $5), so the Sniper skipped a clean token.
+    The reverse order would be worse: a DEAD verdict overwritten by
+    CLEAN could let the Sniper buy a token that failed its checks.
+    """
+
+    _CLEAN_RUG = {"mint_renounced": True, "freeze_renounced": True,
+                  "top_holder_pct": 0.02, "deployer_pct": 0.0,
+                  "liquidity_usd": 50000, "lp_locked": True,
+                  "lp_verifiable": True}
+    _DEAD_RUG = {"mint_renounced": False, "freeze_renounced": True,
+                 "top_holder_pct": 0.02, "deployer_pct": 0.0,
+                 "liquidity_usd": 5, "lp_locked": False,
+                 "lp_verifiable": True}
+
+    def test_same_symbol_different_mints_keep_separate_verdicts(self):
+        rug = RugChecker(config=self.cfg, store=self.store, llm=self.llm,
+                         rpc=None, dex=None)
+        sniper = Sniper(config=self.cfg, store=self.store, llm=self.llm,
+                        trader=self.trader, prices=self.prices)
+        clean_addr = "RETAlLCLEAN11111111111111111111111111111111"
+        dead_addr = "RETAlLDEAD111111111111111111111111111111111"
+        # Same symbol, different mints, checked in the order the
+        # 2026-12-09 scan saw them: CLEAN first, DEAD second.
+        rep_clean = rug.run({"token": "Retail", "address": clean_addr,
+                             "date": "2026-12-09", "mock_rug": self._CLEAN_RUG})
+        rep_dead = rug.run({"token": "Retail", "address": dead_addr,
+                            "date": "2026-12-09", "mock_rug": self._DEAD_RUG})
+        self.assertEqual(rep_clean["status"], "CLEAN")
+        self.assertEqual(rep_dead["status"], "DEAD")
+        # The store must still return each verdict by address.
+        self.assertEqual(self.store.get_rug_report(clean_addr, "2026-12-09")["status"], "CLEAN")
+        self.assertEqual(self.store.get_rug_report(dead_addr, "2026-12-09")["status"], "DEAD")
+        # Sniper: DEAD mint is vetoed even with a perfect whale score...
+        out_dead = sniper.run({"token": "Retail", "symbol": "RETAIL",
+                               "address": dead_addr, "date": "2026-12-09",
+                               "whale_score": 10, "mock_price": 0.001})
+        self.assertEqual(out_dead["action"], "SKIP")
+        # ...while the CLEAN mint with smart-money interest buys.
+        out_clean = sniper.run({"token": "Retail", "symbol": "RETAIL",
+                                "address": clean_addr, "date": "2026-12-09",
+                                "whale_score": 6, "mock_price": 0.001})
+        self.assertEqual(out_clean["action"], "BUY")
+
+    def test_scout_skips_non_solana_profiles(self):
+        """The DexScreener profiles feed is multi-chain; EVM profiles
+        have no RugCheck report and fail closed, wasting scan slots."""
+        from agents.scout import Scout
+
+        class _FakeDex:
+            # Reuse the real pair helpers; only the feed is faked.
+            best_solana_pair = staticmethod(DexScreener.best_solana_pair)
+            pair_snapshot = staticmethod(DexScreener.pair_snapshot)
+
+            def latest_profiles(self):
+                return True, [
+                    {"chainId": "ethereum", "tokenAddress": "0xEVM11111111111111111111111111111111111111",
+                     "symbol": "EvilEth"},
+                    {"chainId": "solana", "tokenAddress": "SOL1111111111111111111111111111111111111111",
+                     "symbol": "GoodOne"},
+                    {"chainId": "bsc", "tokenAddress": "0xBSC1111111111111111111111111111111111111111",
+                     "symbol": "BscCoin"},
+                    {"chainId": "solana", "tokenAddress": "SOL2222222222222222222222222222222222222222",
+                     "symbol": "GoodTwo"},
+                ]
+
+            def token_pairs(self, mint):
+                return True, [{"chainId": "solana", "dexId": "raydium",
+                               "pairAddress": "pair1", "priceUsd": "0.01",
+                               "baseToken": {"symbol": "X"}, "quoteToken": {"symbol": "SOL"},
+                               "liquidity": {"usd": 50000}, "volume": {"h24": 1000},
+                               "priceChange": {"h24": 5}, "fdv": 100000,
+                               "pairCreatedAt": 0}]
+
+        scout = Scout(config=self.cfg, store=self.store, llm=self.llm, dex=_FakeDex())
+        out = scout.run({"date": "2026-12-09"})
+        addrs = [l["address"] for l in out["launches"]]
+        self.assertEqual(addrs, ["SOL1111111111111111111111111111111111111111",
+                                 "SOL2222222222222222222222222222222222222222"])
+
+
 class TestDemoDay(unittest.TestCase):
     def test_full_demo_day_pipeline(self):
         """End-to-end demo day: every handoff validates, veto holds."""
@@ -151,10 +238,11 @@ class TestDemoDay(unittest.TestCase):
         desk = Desk(tmp_cfg)
         handoffs = desk.run_day("2026-11-30", demo=True)
         self.assertEqual(len(handoffs["scout"]["launches"]), 3)
-        self.assertEqual(handoffs["rug_checker"]["RugPull Inu"]["status"], "DEAD")
-        self.assertEqual(handoffs["rug_checker"]["NeonCat"]["status"], "CLEAN")
-        self.assertEqual(handoffs["sniper"]["NeonCat"]["action"], "BUY")
-        self.assertEqual(handoffs["sniper"]["SlowMoon"]["action"], "SKIP")
+        # Handoffs are keyed by mint address, not symbol (see TestIdentity).
+        self.assertEqual(handoffs["rug_checker"]["RUG11111111111111111111111111111111111111111"]["status"], "DEAD")
+        self.assertEqual(handoffs["rug_checker"]["NEON1111111111111111111111111111111111111111"]["status"], "CLEAN")
+        self.assertEqual(handoffs["sniper"]["NEON1111111111111111111111111111111111111111"]["action"], "BUY")
+        self.assertEqual(handoffs["sniper"]["MOON1111111111111111111111111111111111111111"]["action"], "SKIP")
         self.assertEqual(handoffs["risk_manager"]["positions"][0]["action"], "TAKE_50")
         self.assertTrue(desk.veto_test("2026-11-30"))
         desk.store.close()

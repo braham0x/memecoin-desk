@@ -7,7 +7,7 @@
 set -u
 BOT_DIR="$HOME/workspace/memecoin-desk"
 LOG="$BOT_DIR/telegram_bot/bot.log"
-if pgrep -f "telegram_bot/bot.py" >/dev/null 2>&1; then
+if pgrep -f "telegram_bot/bot.p[y]" >/dev/null 2>&1; then
   exit 0
 fi
 export HTTPS_PROXY=http://hatch-egress-proxy:3128

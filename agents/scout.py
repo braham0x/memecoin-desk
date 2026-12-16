@@ -50,7 +50,20 @@ class Scout(AgentBase):
             self.log_decision("scout", "SCAN",
                               "DexScreener latest-profiles feed failed; returning empty list (fail closed)")
             return {"date": date, "launches": []}
-        for prof in profiles[:MAX_LAUNCHES]:
+        # The profiles feed is multi-chain. Only Solana profiles are
+        # usable: EVM addresses (0x...) have no RugCheck report and fail
+        # closed in Rug Checker, wasting scan slots. Collect up to
+        # MAX_LAUNCHES Solana profiles, skipping the rest.
+        skipped = 0
+        sol_profiles = []
+        for prof in profiles:
+            if prof.get("chainId") != "solana":
+                skipped += 1
+                continue
+            sol_profiles.append(prof)
+            if len(sol_profiles) >= MAX_LAUNCHES:
+                break
+        for prof in sol_profiles:
             mint = prof.get("tokenAddress")
             if not mint:
                 continue
@@ -61,7 +74,7 @@ class Scout(AgentBase):
                 if best:
                     snap = self.dex.pair_snapshot(best)
             launches.append({
-                "token": prof.get("description") or prof.get("name") or mint,
+                "token": (snap["symbol"] if snap else None) or prof.get("symbol") or prof.get("name") or mint,
                 "symbol": snap["symbol"] if snap else (prof.get("symbol") or ""),
                 "address": mint,
                 "volume_24h": snap["volume_24h"] if snap and snap["volume_24h"] is not None else 0.0,
@@ -75,5 +88,7 @@ class Scout(AgentBase):
         if not ok_v:
             self.log_decision("scout", "SCAN", f"output failed validation ({errors}); empty list")
             return {"date": date, "launches": []}
-        self.log_decision("scout", "SCAN", f"found {len(launches)} launches")
+        self.log_decision("scout", "SCAN",
+                          f"found {len(launches)} launches"
+                          + (f" ({skipped} non-Solana profiles skipped)" if skipped else ""))
         return out

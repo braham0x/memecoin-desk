@@ -33,9 +33,16 @@
 - Never buy if LP is unlocked or LP lock cannot be verified
   (unless the user explicitly overrides with confirmation — and that
   override must be recorded in the decision log with the user's words).
+  LP lock is verified via the RugCheck.xyz public API (free, no key):
+  a market counts as locked when its lpLockedPct >= 50% or its LP is
+  burned; pump.fun bonding-curve markets count by their lpLockedPct.
+  If RugCheck returns no market data at all, the lock is unverifiable
+  and the token is DEAD — the rule is NOT dropped, it can now pass.
 - Prefer tokens with smart money already in (Whale Watcher score >= 3).
 - Never buy a token whose top holder owns > 20% or whose deployer
-  still holds > 10%.
+  still holds > 10%. Top holders come from RugCheck topHolders with
+  known AMM / LOCKER accounts and market pool addresses excluded —
+  a bonding curve holding ~97% of supply is infrastructure, not a whale.
 
 ## 3. Risk rules
 - Risk Manager takes 50% off at 3x. The remainder rides with a
@@ -47,6 +54,11 @@
 ## 4. Data honesty
 - Never invent holder percentages, contract details, prices, or volumes.
 - Every number must come from a tool call or from code computation.
+  RugCheck.xyz (free public report API, no key) is the source for mint /
+  freeze authority, LP lock and holder concentration; DexScreener is the
+  source for liquidity, with RugCheck totalMarketLiquidity as fallback
+  when DexScreener has no pair; the Solana RPC is used only for a deployer
+  holding check when a deployer address is supplied.
 - If a tool fails, returns nothing, or data is missing: mark the token
   DEAD (Rug Checker) or SKIP (other agents). FAIL CLOSED.
 - If an LLM output is not valid JSON matching the agent's schema,

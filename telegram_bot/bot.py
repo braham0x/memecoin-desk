@@ -1,10 +1,23 @@
 #!/usr/bin/env python3
-"""Telegram bot for the Memecoin Desk — PAPER MODE ONLY.
+"""Telegram bot for the Memecoin Desk — the desk's front door.
 
-The bot is a read-only window into the desk plus a button to trigger a
-paper run. It can NEVER place a real trade, move real money, or touch
-keys: there is no real-execution code in this project at all, and the
-bot refuses any message asking for it.
+Braham runs the desk from here with taps: a main menu (/start) with a
+button for every service — Status, Run desk, Decisions, Watchlist,
+Check a token, Wallet & funding, Help. No command typing needed, and
+no trip to the main chat to ask questions or start things.
+
+The bot is READ-ONLY plus one run trigger and one key reveal. It
+reads the desk DB (mode=ro), runs ad-hoc Rug Checker verdicts, and
+shows the hot wallet. On Braham's explicit tap-through confirmation
+(and only in his whitelisted chat) it shows him his own wallet
+private key in a copyable code block that auto-deletes after 60
+seconds, so he can import the wallet into Phantom himself; the key
+is read from the key file at reveal time only and is never logged
+or stored. It can NEVER flip execution flags, arm live trading, or
+move funds: there is no code here that writes config, signs, or
+sends a transaction. Arming stays a deliberate step in the main
+chat. The desk run it triggers (./run-live.sh run) follows whatever
+mode config.yaml says — paper unless Braham armed it there.
 
 Auth: the bot token lives in the Secure Vault (connection
 custom.telegram) and never appears in a file, env var, log or chat.
@@ -36,10 +49,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import InvalidToken, NetworkError
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -75,6 +89,82 @@ REAL_TRADE_RE = re.compile(
 )
 
 _RUN_LOCK = asyncio.Lock()
+
+# ------------------------------------------------------------ main menu
+# Every service as a tap. Callback data is "menu:<action>"; the
+# handler in on_menu_callback dispatches on it.
+MENU_BUTTONS = [
+    [InlineKeyboardButton("📊 Status", callback_data="menu:status"),
+     InlineKeyboardButton("▶️ Run desk", callback_data="menu:run")],
+    [InlineKeyboardButton("📝 Decisions", callback_data="menu:decisions"),
+     InlineKeyboardButton("👀 Watchlist", callback_data="menu:watchlist")],
+    [InlineKeyboardButton("🔍 Check a token", callback_data="menu:check"),
+     InlineKeyboardButton("👛 Wallet", callback_data="menu:wallet")],
+    [InlineKeyboardButton("❓ Help", callback_data="menu:help")],
+]
+MAIN_MENU_MARKUP = InlineKeyboardMarkup(MENU_BUTTONS)
+BACK_MARKUP = InlineKeyboardMarkup(
+    [[InlineKeyboardButton("🏠 Main menu", callback_data="menu:menu")]])
+WALLET_MARKUP = InlineKeyboardMarkup([
+    [InlineKeyboardButton("🔑 My wallet key", callback_data="menu:key")],
+    [InlineKeyboardButton("🏠 Main menu", callback_data="menu:menu")],
+])
+KEY_CONFIRM_MARKUP = InlineKeyboardMarkup([
+    [InlineKeyboardButton("Yes, show my key",
+                          callback_data="menu:key_confirm")],
+    [InlineKeyboardButton("Cancel", callback_data="menu:wallet")],
+])
+KEY_AUTO_DELETE_SECS = 60
+
+
+def main_menu_text() -> str:
+    """Text for /start and the 🏠 Main menu button. The mode line is
+    read live from config.yaml so it never claims paper when live."""
+    return (
+        "👋 Memecoin Desk bot\n\n"
+        f"Mode: {desk.execution_mode_label()}\n\n"
+        "Tap a button below — no commands needed.\n\n"
+        "• Status — positions, P&L, today's scan\n"
+        "• Run desk — run today's scan now (max 1 per 30 min)\n"
+        "• Decisions — recent agent decisions\n"
+        "• Watchlist — smart wallets + Analyst picks\n"
+        "• Check a token — safety check any Solana mint\n"
+        "• Wallet — balance, funding address, your wallet key\n"
+        "• Help — simple guide + command list\n\n"
+        "Commands work too: /status /run /watchlist /decisions /help"
+    )
+
+
+HELP_TEXT = (
+    "📖 Simple guide\n\n"
+    "1) Copy your wallet address: tap 👛 Wallet, then tap the "
+    "address to copy it.\n"
+    "2) Send SOL to it: from Phantom or an exchange, send SOL on "
+    "Solana mainnet to that address. Plain transfer, no swap. "
+    "Start small — only what you can afford to lose.\n"
+    "3) Auto-buy: tap ▶️ Run desk. The desk scans new tokens, the "
+    "Rug Checker kills the unsafe ones, and the Sniper buys only "
+    "clean tokens that smart wallets are already holding. It sells "
+    "half at 3x and cuts at -50%. While the mode says PAPER, no "
+    "real money moves; live trading is armed in the main chat.\n"
+    "4) Stop: don't tap Run desk, and tell Muse in the main chat "
+    "to switch execution off. Nothing trades between runs.\n"
+    "5) Withdraw: tap 👛 Wallet → 🔑 My wallet key → Yes, show my "
+    "key. Copy the key, open Phantom → Add wallet → Import Private "
+    "Key, paste it. Your funds are now in Phantom — send them "
+    "anywhere. Never share that key with anyone.\n\n"
+    "Commands (buttons do the same):\n"
+    "/status — open positions, P&L, today's scan\n"
+    "/run — trigger a full run now (max 1 per 30 min)\n"
+    "/watchlist — smart wallets + Analyst picks\n"
+    "/decisions — last 10 agent decisions\n"
+    "/help — this guide\n\n"
+    "Check a token: tap 🔍 Check a token, then paste a Solana mint "
+    "address. I run the desk's Rug Checker on it live and reply with "
+    "the verdict — nothing is bought or sold.\n\n"
+    "This bot cannot enable live trading, arm the desk, or move "
+    "funds. Arming stays in the main chat."
+)
 
 
 def _sanitize_no_proxy() -> None:
@@ -219,16 +309,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     _log_command(update, "start")
     await update.message.reply_text(
-        "👋 Memecoin Desk bot — *paper trading only.*\n\n"
-        "I watch the desk for you. No real money ever moves here; "
-        "there is no real-trading code in this project.\n\n"
-        "• /status — open paper positions + P&L\n"
-        "• /run — run today's scan now (paper, ~2 min)\n"
-        "• /watchlist — tomorrow's watchlist\n"
-        "• /decisions — recent agent decisions\n"
-        "• /help — this list",
-        parse_mode="Markdown",
-    )
+        main_menu_text(), reply_markup=MAIN_MENU_MARKUP)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -236,15 +317,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         _log_unregistered(update, "help")
         return
     _log_command(update, "help")
-    await update.message.reply_text(
-        "Commands (paper mode only):\n"
-        "/status — open positions, P&L, today's decisions\n"
-        "/run — trigger a full paper run now (max 1 per 30 min)\n"
-        "/watchlist — tomorrow's watchlist from the Analyst\n"
-        "/decisions — last 10 agent decisions\n"
-        "/help — this list\n\n"
-        "I can't do real trades, move real money, or handle keys.",
-    )
+    await update.message.reply_text(HELP_TEXT)
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -266,7 +339,8 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     _log_command(update, "watchlist")
     try:
-        text = desk.format_watchlist()
+        text = (desk.format_smart_wallet_watchlist() + "\n\n"
+                + desk.format_watchlist())
     except Exception as exc:
         logger.warning("watchlist failed: %s", exc)
         text = "Couldn't read the watchlist right now. Try again later."
@@ -308,10 +382,207 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     asyncio.create_task(_do_run(update.effective_chat.id, context))
 
 
+async def _auto_delete(context: ContextTypes.DEFAULT_TYPE,
+                       chat_id: int, message_id: int) -> None:
+    """Delete the key message after KEY_AUTO_DELETE_SECS. Best-effort:
+    if Telegram refuses (already deleted by Braham, etc.) stay quiet."""
+    await asyncio.sleep(KEY_AUTO_DELETE_SECS)
+    try:
+        await context.bot.delete_message(chat_id=chat_id,
+                                         message_id=message_id)
+    except Exception as exc:  # never raise from a background task
+        logger.warning("key message auto-delete failed: %s",
+                       type(exc).__name__)
+
+
+# ---------------------------------------------------------- menu callbacks
+async def on_menu_callback(update: Update,
+                           context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Every menu button tap. Same actions as the /commands, done by
+    editing the menu message in place (plus a 🏠 Main menu button to
+    get back). Non-whitelisted chats are ignored silently, like
+    everywhere else. The query is always answered so the spinner
+    clears."""
+    query = update.callback_query
+    if query is None:
+        return
+    if not is_allowed(update):
+        _log_unregistered(update, "menu")
+        return
+    data = query.data or ""
+    await query.answer()
+    user_data = getattr(context, "user_data", None)
+    if user_data is None:
+        user_data = {}
+
+    if data == "menu:menu":
+        user_data.pop("awaiting_mint", None)
+        await query.edit_message_text(
+            main_menu_text(), reply_markup=MAIN_MENU_MARKUP)
+        return
+
+    if data == "menu:status":
+        try:
+            text = desk.format_status()
+        except Exception as exc:
+            logger.warning("status failed: %s", exc)
+            text = "Couldn't read desk state right now. Try again later."
+        await query.edit_message_text(
+            text, parse_mode="Markdown", reply_markup=BACK_MARKUP)
+        return
+
+    if data == "menu:decisions":
+        try:
+            text = desk.format_decisions()
+        except Exception as exc:
+            logger.warning("decisions failed: %s", exc)
+            text = "Couldn't read decisions right now. Try again later."
+        await query.edit_message_text(text, reply_markup=BACK_MARKUP)
+        return
+
+    if data == "menu:watchlist":
+        try:
+            text = (desk.format_smart_wallet_watchlist() + "\n\n"
+                    + desk.format_watchlist())
+        except Exception as exc:
+            logger.warning("watchlist failed: %s", exc)
+            text = "Couldn't read the watchlist right now. Try again later."
+        await query.edit_message_text(text, reply_markup=BACK_MARKUP)
+        return
+
+    if data == "menu:help":
+        await query.edit_message_text(HELP_TEXT, reply_markup=BACK_MARKUP)
+        return
+
+    if data == "menu:wallet":
+        try:
+            text = await asyncio.to_thread(desk.format_wallet)
+        except Exception as exc:
+            logger.warning("wallet failed: %s", exc)
+            text = "Couldn't read the wallet right now. Try again later."
+        await query.edit_message_text(
+            text, parse_mode="Markdown", reply_markup=WALLET_MARKUP)
+        return
+
+    if data == "menu:key":
+        # Warning + explicit confirmation before any reveal. Nothing
+        # is read from the key file at this step.
+        await query.edit_message_text(
+            "🔑 Your wallet private key\n\n"
+            "⚠️ Anyone with this key controls the funds in this "
+            "wallet. Never share it, never paste it into a website, "
+            "and delete the message after copying.\n\n"
+            "It will appear in a code block — tap it to copy. The "
+            f"message deletes itself after {KEY_AUTO_DELETE_SECS} "
+            "seconds.\n\n"
+            "Show it now?",
+            reply_markup=KEY_CONFIRM_MARKUP)
+        return
+
+    if data == "menu:key_confirm":
+        # Whitelisted chat only (checked above). Read the key at
+        # reveal time only; never log it or the message text.
+        try:
+            key = desk.read_wallet_key_base58()
+        except Exception as exc:
+            logger.warning("wallet key reveal failed: %s",
+                           type(exc).__name__)
+            await query.edit_message_text(
+                "Couldn't read the wallet key right now. Nothing was "
+                "shown. Try again later, or ask in the main chat.",
+                reply_markup=WALLET_MARKUP)
+            return
+        chat_id = update.effective_chat.id
+        sent = await context.bot.send_message(
+            chat_id=chat_id,
+            text=("🔑 Your private key — tap the block to copy:\n"
+                  f"```\n{key}\n```\n"
+                  "⚠️ Anyone with this key controls the funds. Never "
+                  "share it. Import it into Phantom (Add wallet → "
+                  "Import Private Key) to withdraw. This message "
+                  f"deletes itself in {KEY_AUTO_DELETE_SECS} seconds "
+                  "— delete it yourself sooner once copied."),
+            parse_mode="Markdown")
+        del key  # drop our reference as soon as it is sent
+        logger.info("wallet key revealed to whitelisted chat %s", chat_id)
+        await query.edit_message_text(
+            "🔑 Key sent below. Copy it now — it deletes itself in "
+            f"{KEY_AUTO_DELETE_SECS} seconds.",
+            reply_markup=WALLET_MARKUP)
+        asyncio.create_task(
+            _auto_delete(context, chat_id, sent.message_id))
+        return
+
+    if data == "menu:check":
+        user_data["awaiting_mint"] = True
+        await query.edit_message_text(
+            "🔍 Check a token\n\n"
+            "Paste a Solana mint address (32–44 base58 characters).\n\n"
+            "I'll run the desk's Rug Checker on it live and reply with "
+            "the verdict — CLEAN or DEAD, risk score, LP lock, top "
+            "holder, liquidity, mint/freeze authority. Nothing is "
+            "bought or sold.\n\n"
+            "Send \"cancel\" to go back.",
+            reply_markup=BACK_MARKUP)
+        return
+
+    if data == "menu:run":
+        if _RUN_LOCK.locked():
+            await query.edit_message_text(
+                "A run is already in progress — I'll report when it "
+                "finishes.", reply_markup=BACK_MARKUP)
+            return
+        allowed, wait = check_run_allowed()
+        if not allowed:
+            await query.edit_message_text(
+                f"⏳ Only one run per 30 min — next run available in "
+                f"{wait // 60} min {wait % 60}s.",
+                reply_markup=BACK_MARKUP)
+            return
+        await query.edit_message_text(
+            "🔍 Running today's scan… about 2 minutes. "
+            "I'll report back when it's done.",
+            reply_markup=BACK_MARKUP)
+        asyncio.create_task(_do_run(update.effective_chat.id, context))
+        return
+
+    await query.edit_message_text(
+        "Unknown button — tap 🏠 Main menu to start over.",
+        reply_markup=BACK_MARKUP)
+
+
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Non-command text, allowed chat only. Guards: never accept a token
     or key pasted in chat, and refuse anything asking for real trading."""
     if not is_allowed(update):
+        return
+    user_data = getattr(context, "user_data", None) or {}
+    if user_data.get("awaiting_mint"):
+        # Check-a-token flow: the next message must be a mint address.
+        text = (update.message.text or "").strip()
+        if text.lower() == "cancel":
+            user_data.pop("awaiting_mint", None)
+            await update.message.reply_text(
+                main_menu_text(), reply_markup=MAIN_MENU_MARKUP)
+            return
+        if not desk.validate_mint_address(text):
+            # Never echo the input back — it may be a mistyped secret.
+            await update.message.reply_text(
+                "That doesn't look like a Solana mint address — 32–44 "
+                "base58 characters, no spaces. Paste the mint address "
+                "again, or send \"cancel\" to go back.")
+            return
+        user_data.pop("awaiting_mint", None)
+        await update.message.reply_text(
+            "🔍 Checking that token with the Rug Checker… "
+            "(nothing is bought or sold.)")
+        try:
+            result = await asyncio.to_thread(desk.check_token, text)
+        except Exception as exc:
+            logger.warning("token check failed: %s", exc)
+            result = ("Couldn't check that token right now — the check "
+                      "failed. Try again later.")
+        await update.message.reply_text(result, reply_markup=BACK_MARKUP)
         return
     text = update.message.text or ""
     if TOKEN_RE.search(text) or "hsurr:" in text:
@@ -324,9 +595,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if REAL_TRADE_RE.search(text):
         await update.message.reply_text(
-            "This desk is paper trading only. I can't place real trades, "
-            "move real money, or handle keys — and there is no code here "
-            "that could.")
+            "Never paste a private key or seed phrase in chat — I "
+            "won't accept one. To see your own wallet key, tap "
+            "👛 Wallet → 🔑 My wallet key. Trading follows the mode "
+            "in 👛 Wallet (paper trading only until armed in the "
+            "main chat); this bot can't move funds.")
         return
     await update.message.reply_text(
         "I only answer commands — try /help for the list.")
@@ -375,6 +648,7 @@ def _build_app(surrogate: str) -> Application:
     app.add_handler(CommandHandler("watchlist", cmd_watchlist))
     app.add_handler(CommandHandler("decisions", cmd_decisions))
     app.add_handler(CommandHandler("run", cmd_run))
+    app.add_handler(CallbackQueryHandler(on_menu_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     # Polling drops are retried by PTB's loop already; this handler
     # only makes them log as one warning line instead of a crash-like

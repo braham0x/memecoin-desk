@@ -78,10 +78,37 @@ chains:
   jupiter_price_api: "https://api.jup.ag/price/v3"
 
 smart_wallets:
-  # Known smart-money wallets to track. Empty by default — add addresses here.
-  # These are PUBLIC on-chain addresses, never private keys.
-  watchlist: []
-  # e.g. "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
+  # Known smart-money wallets to track. PUBLIC on-chain addresses only,
+  # never private keys. Loaded 2026-12-12 from public leaderboards
+  # (DexTrading 30-day realized-profit radar, bots excluded by source;
+  # Nansen-cited wallet via thevoiceofmoney) and verified on-chain the
+  # same day via Solana RPC: active within ~24h, real tx history,
+  # system-program owned (not a program/exchange), human-ish pace.
+  # Wallets rotate fast — re-verify monthly; stale ones score nothing.
+  watchlist:
+    # DexTrading #2, +$1.64M taken/30d (92% win — unusually high, treat
+    # with care). On-chain 2026-12-12: tx 1.4h before check, 100 tx
+    # over 48.9h, 1 failed, 2 token accounts, SOL swept to ~0.
+    - "CekgnQ8uXndjwpM2RpSitgr46USTieTNJ3Zs6VkEm3qN"
+    # DexTrading #5, +$697K taken/30d. On-chain: tx 4.1h before check,
+    # 100 tx over 18.5h, 1 failed, 2 token accounts, SOL swept to ~0.
+    - "Fvg7nexyiy9PtXrEfdrfHX55gzUxnXZC8UbhgtT9sB6e"
+    # Day trader, median hold 16.1h, +$65K/30d (Oct 2026 radar).
+    # On-chain: active minutes before check, 43.9 SOL, 12 token
+    # accounts held. Hold time suits the desk's holdings check.
+    - "MobS6L5HhVJtxpeafDgREsweWFh53xFoUeP9pgbaDSf"
+    # Nansen-cited: $909K realized, 61% win rate, 184 tokens traded.
+    # On-chain: tx 1.2h before check, 273.9 SOL, 188 nonzero token
+    # accounts, 0 failed in last 100 tx.
+    - "77n6X7LtGy5AZprsvjZu1eaekJpxqLeVRZLPJZdBYyg9"
+    # Scalper (2-min median hold), +$55.9K/30d (Oct radar). On-chain:
+    # active minutes before check, 362.1 SOL, 44 nonzero token
+    # accounts. Fast — holdings signal is weaker, kept for coverage.
+    - "BwPFmWgirMuf7RDyxxBg8eBHwFuqSTupSdtgG3DRNpDd"
+    # Scalper (6.4-min median hold), +$134.7K/30d (Oct radar).
+    # On-chain: tx 0.5h before check, 23.1 SOL, 11 nonzero token
+    # accounts. Fast — same caveat as above.
+    - "Fpf2DJPM3n7LB9RWKaZ2zQ3KRcVWACHXpjngBNS99Q2H"
 
 paths:
   state_db: "state/desk.db"

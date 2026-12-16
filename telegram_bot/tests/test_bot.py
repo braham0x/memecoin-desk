@@ -53,8 +53,26 @@ def make_update(chat_id: int, text: str = "/start"):
     )
 
 
-def make_context():
-    return SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+def make_callback_update(chat_id: int, data: str):
+    """A fake Update carrying an inline-button tap (callback query)."""
+    query = SimpleNamespace(
+        data=data,
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+        message=SimpleNamespace(text="menu"),
+    )
+    return SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id),
+        callback_query=query,
+        message=None,
+    )
+
+
+def make_context(user_data=None):
+    return SimpleNamespace(
+        bot=SimpleNamespace(send_message=AsyncMock()),
+        user_data={} if user_data is None else user_data,
+    )
 
 
 class AccessControlTests(unittest.IsolatedAsyncioTestCase):
@@ -69,7 +87,13 @@ class AccessControlTests(unittest.IsolatedAsyncioTestCase):
         update.message.reply_text.assert_awaited_once()
         text = update.message.reply_text.call_args[0][0]
         self.assertIn("Memecoin Desk", text)
-        self.assertIn("paper", text.lower())
+        self.assertIn("Mode:", text)
+        markup = update.message.reply_text.call_args[1]["reply_markup"]
+        data = [b.callback_data for row in markup.inline_keyboard
+                for b in row]
+        self.assertEqual(data, ["menu:status", "menu:run", "menu:decisions",
+                                "menu:watchlist", "menu:check", "menu:wallet",
+                                "menu:help"])
 
     async def test_start_other_chat_ignored_silently(self):
         update = make_update(OTHER_CHAT, "/start")
@@ -101,10 +125,49 @@ class StatusTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.db_copy = Path(self.tmp) / "desk.db"
         shutil.copy(REAL_DB, self.db_copy)
+        self._seed_demo_rows()
         self._orig_db = desk.DB_PATH
         desk.DB_PATH = self.db_copy
         self.addCleanup(setattr, desk, "DB_PATH", self._orig_db)
         self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _seed_demo_rows(self):
+        """Re-create the --demo-day rows the live DB no longer has
+        (demo state was cleared 2026-12-03, which left these tests
+        asserting on rows that no longer exist): a NeonCat position,
+        the trades behind its $550 mock P&L, and a RugPull Inu kill.
+        The $550 comes from desk.realised_pnl's own math: TAKE_50 of
+        $800 @ $0.00384 against a $0.0012 entry = 800 - 250 = $550."""
+        import sqlite3
+        import uuid
+        conn = sqlite3.connect(str(self.db_copy))
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT OR REPLACE INTO positions (token, symbol, address,"
+            " entry_price, size_usd, remaining_usd, quantity,"
+            " remaining_qty, opened_at, peak_price, status)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("NeonCat", "NEON", "NEON" + "1" * 40, 0.0012, 500.0, 250.0,
+             500.0 / 0.0012, 250.0 / 0.0012, "2026-11-30T06:00:00+00:00",
+             0.00384, "OPEN"))
+        conn.execute(
+            "INSERT INTO trades (id, ts, token, side, size_usd, price,"
+            " tx, reason) VALUES (?,?,?,?,?,?,?,?)",
+            (str(uuid.uuid4()), "2026-11-30T07:00:00+00:00", "NeonCat",
+             "BUY", 500.0, 0.0012, "PAPER-demo-buy", "demo"))
+        conn.execute(
+            "INSERT INTO trades (id, ts, token, side, size_usd, price,"
+            " tx, reason) VALUES (?,?,?,?,?,?,?,?)",
+            (str(uuid.uuid4()), "2026-11-30T08:00:00+00:00", "NeonCat",
+             "TAKE_50", 800.0, 0.00384, "PAPER-demo-take50",
+             "3.2x; took 50% off"))
+        conn.execute(
+            "INSERT INTO decisions (ts, agent, token, decision, reasoning)"
+            " VALUES (?,?,?,?,?)",
+            (now, "rug_checker", "RugPull Inu", "DEAD",
+             "mint authority NOT renounced"))
+        conn.commit()
+        conn.close()
 
     def test_status_shows_demo_position_labelled(self):
         text = desk.format_status()
@@ -320,7 +383,11 @@ class SurrogateAuthTests(unittest.TestCase):
         app = bot._build_app("hsurr:test123")
         self.assertEqual(app.bot.token, "hsurr:test123")
         handlers = app.handlers.get(0, [])
-        self.assertEqual(len(handlers), 7)  # 6 commands + text handler
+        # 6 commands + callback-query handler + text handler
+        self.assertEqual(len(handlers), 8)
+        from telegram.ext import CallbackQueryHandler
+        self.assertTrue(any(isinstance(h, CallbackQueryHandler)
+                            for h in handlers))
 
     def test_fetch_surrogate_returns_none_when_authd_fails(self):
         class FakeCredError(RuntimeError):
@@ -416,6 +483,450 @@ class DemoDetectionTests(unittest.TestCase):
             "RugPull Inu", "RUG11111111111111111111111111111111111111111"))
         self.assertFalse(desk.is_demo_token("NeonCat", "SomeRealMintAddress123"))
         self.assertFalse(desk.is_demo_token("RealToken", "NEON1111111111111111111111111111111111111111"))
+
+
+class MenuCallbackTests(unittest.IsolatedAsyncioTestCase):
+    """Inline menu buttons: every tap does its service, other chats
+    are ignored, unknown buttons fail gracefully."""
+
+    def setUp(self):
+        self._env = patch.dict(os.environ, {"TELEGRAM_ALLOWED_CHAT_ID": str(ALLOWED_CHAT)})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self._orig_state = bot.RUN_STATE_FILE
+        bot.RUN_STATE_FILE = Path(tempfile.mkdtemp()) / ".last_run"
+        self.addCleanup(shutil.rmtree, str(bot.RUN_STATE_FILE.parent), True)
+        self.addCleanup(setattr, bot, "RUN_STATE_FILE", self._orig_state)
+
+    async def test_menu_status_edits_message(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:status")
+        with patch.object(desk, "format_status",
+                          return_value="📊 STATUS HERE"):
+            await bot.on_menu_callback(update, make_context())
+        query = update.callback_query
+        query.answer.assert_awaited_once()
+        query.edit_message_text.assert_awaited_once()
+        args, kwargs = query.edit_message_text.call_args
+        self.assertEqual(args[0], "📊 STATUS HERE")
+        self.assertIn("menu:menu", [b.callback_data for row in
+                                    kwargs["reply_markup"].inline_keyboard
+                                    for b in row])
+
+    async def test_menu_decisions_and_help(self):
+        for data, patch_target, canned, needle in [
+                ("menu:decisions", "format_decisions", "📝 recent decisions",
+                 "decisions"),
+                ("menu:help", None, None, "Check a token")]:
+            update = make_callback_update(ALLOWED_CHAT, data)
+            if patch_target:
+                with patch.object(desk, patch_target, return_value=canned):
+                    await bot.on_menu_callback(update, make_context())
+            else:
+                await bot.on_menu_callback(update, make_context())
+            text = update.callback_query.edit_message_text.call_args[0][0]
+            self.assertIn(needle, text)
+
+    async def test_menu_watchlist_shows_smart_wallets(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:watchlist")
+        with patch.object(desk, "format_smart_wallet_watchlist",
+                          return_value="SMART"), \
+             patch.object(desk, "format_watchlist", return_value="ANALYST"):
+            await bot.on_menu_callback(update, make_context())
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertIn("SMART", text)
+        self.assertIn("ANALYST", text)
+
+    async def test_menu_wallet_edits_message(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:wallet")
+        with patch.object(desk, "format_wallet",
+                          return_value="👛 WALLET HERE"):
+            await bot.on_menu_callback(update, make_context())
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertEqual("👛 WALLET HERE", text)
+
+    async def test_menu_check_prompts_for_mint(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:check")
+        ctx = make_context()
+        await bot.on_menu_callback(update, ctx)
+        self.assertTrue(ctx.user_data.get("awaiting_mint"))
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertIn("mint address", text)
+        self.assertIn("cancel", text)
+
+    async def test_menu_back_to_main_menu(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:menu")
+        ctx = make_context({"awaiting_mint": True})
+        await bot.on_menu_callback(update, ctx)
+        self.assertNotIn("awaiting_mint", ctx.user_data)
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertIn("Tap a button", text)
+
+    async def test_menu_unknown_button(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:nope")
+        await bot.on_menu_callback(update, make_context())
+        update.callback_query.answer.assert_awaited_once()
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertIn("Unknown button", text)
+
+    async def test_menu_other_chat_ignored(self):
+        update = make_callback_update(OTHER_CHAT, "menu:status")
+        await bot.on_menu_callback(update, make_context())
+        update.callback_query.answer.assert_not_called()
+        update.callback_query.edit_message_text.assert_not_called()
+
+    async def test_menu_run_refused_within_cooldown(self):
+        bot.mark_run_started()
+        update = make_callback_update(ALLOWED_CHAT, "menu:run")
+        await bot.on_menu_callback(update, make_context())
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertIn("30 min", text)
+
+    async def test_menu_run_refused_while_running(self):
+        await bot._RUN_LOCK.acquire()
+        try:
+            update = make_callback_update(ALLOWED_CHAT, "menu:run")
+            await bot.on_menu_callback(update, make_context())
+            text = update.callback_query.edit_message_text.call_args[0][0]
+            self.assertIn("already in progress", text)
+        finally:
+            bot._RUN_LOCK.release()
+
+
+class TokenCheckFlowTests(unittest.IsolatedAsyncioTestCase):
+    """Tap Check a token → paste a mint → verdict. Bad input is
+    rejected without being echoed; nothing is ever bought."""
+
+    def setUp(self):
+        self._env = patch.dict(os.environ, {"TELEGRAM_ALLOWED_CHAT_ID": str(ALLOWED_CHAT)})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+    async def test_valid_mint_runs_check_and_clears_state(self):
+        mint = "A" * 44
+        ctx = make_context({"awaiting_mint": True})
+        update = make_update(ALLOWED_CHAT, mint)
+        with patch.object(desk, "check_token",
+                          return_value="✅ CLEAN — risk score 5/100") as chk:
+            await bot.on_text(update, ctx)
+        chk.assert_called_once_with(mint)
+        self.assertNotIn("awaiting_mint", ctx.user_data)
+        last = update.message.reply_text.call_args[0][0]
+        self.assertIn("CLEAN", last)
+
+    async def test_invalid_mint_rejected_without_echo(self):
+        bad = "hello world!!! not an address"
+        ctx = make_context({"awaiting_mint": True})
+        update = make_update(ALLOWED_CHAT, bad)
+        with patch.object(desk, "check_token") as chk:
+            await bot.on_text(update, ctx)
+        chk.assert_not_called()
+        self.assertTrue(ctx.user_data.get("awaiting_mint"))
+        text = update.message.reply_text.call_args[0][0]
+        self.assertIn("doesn't look like a Solana mint address", text)
+        self.assertNotIn("hello world", text)
+
+    async def test_cancel_clears_state_and_shows_menu(self):
+        ctx = make_context({"awaiting_mint": True})
+        update = make_update(ALLOWED_CHAT, "cancel")
+        await bot.on_text(update, ctx)
+        self.assertNotIn("awaiting_mint", ctx.user_data)
+        text = update.message.reply_text.call_args[0][0]
+        self.assertIn("Tap a button", text)
+
+    async def test_check_from_other_chat_ignored(self):
+        ctx = make_context({"awaiting_mint": True})
+        update = make_update(OTHER_CHAT, "A" * 44)
+        with patch.object(desk, "check_token") as chk:
+            await bot.on_text(update, ctx)
+        chk.assert_not_called()
+        update.message.reply_text.assert_not_called()
+
+
+class CheckTokenTests(unittest.TestCase):
+    """desk.check_token formatting, with a stubbed RugChecker (no
+    network)."""
+
+    CANNED_CONFIG = {
+        "trading": {"max_top_holder_pct": 0.20, "min_liquidity_usd": 20000},
+        "chains": {"solana_rpc_url": "https://example.invalid",
+                   "dexscreener_api_base": "https://example.invalid"},
+    }
+    CLEAN_REPORT = {
+        "token": "TestCoin", "address": "A" * 44, "status": "CLEAN",
+        "risk_score": 5, "reasons": [],
+        "details": {"mint_renounced": True, "freeze_renounced": True,
+                    "lp_locked": True, "lp_locked_pct": 100.0,
+                    "top_holder_pct": 0.02, "deployer_pct": 0.0,
+                    "liquidity_usd": 45000.0, "rugcheck_score": 3.0,
+                    "top_holder_pct_raw": 0.02},
+    }
+    DEAD_REPORT = {
+        "token": "Ruggy", "address": "B" * 44, "status": "DEAD",
+        "risk_score": 85, "reasons": ["mint authority NOT renounced",
+                                     "LP is unlocked"],
+        "details": {"mint_renounced": False, "freeze_renounced": True,
+                    "lp_locked": False, "lp_locked_pct": 20.0,
+                    "top_holder_pct": 0.35, "deployer_pct": 0.0,
+                    "liquidity_usd": 5000.0, "rugcheck_score": 80.0,
+                    "top_holder_pct_raw": 0.35},
+    }
+
+    class _StubChecker:
+        def __init__(self, report):
+            self.report = report
+        def check_mint(self, address):
+            return self.report
+
+    def test_clean_verdict_text(self):
+        text = desk.check_token("A" * 44, checker=self._StubChecker(self.CLEAN_REPORT),
+                                config=self.CANNED_CONFIG)
+        self.assertIn("CLEAN", text)
+        self.assertIn("risk score 5/100", text)
+        self.assertIn("LP locked: yes (100% of LP locked)", text)
+        self.assertIn("Top holder: 2.0% of supply (limit 20%)", text)
+        self.assertIn("Liquidity: $45,000", text)
+        self.assertIn("Mint authority: renounced", text)
+        self.assertIn("Freeze authority: renounced", text)
+        self.assertIn("RugCheck score: 3/100", text)
+        self.assertIn("nothing was bought or sold", text)
+
+    def test_dead_verdict_text(self):
+        text = desk.check_token("B" * 44, checker=self._StubChecker(self.DEAD_REPORT),
+                                config=self.CANNED_CONFIG)
+        self.assertIn("DEAD", text)
+        self.assertIn("risk score 85/100", text)
+        self.assertIn("LP locked: NO — only 20% locked", text)
+        self.assertIn("Top holder: 35.0%", text)
+        self.assertIn("Mint authority: NOT renounced", text)
+        self.assertIn("mint authority NOT renounced", text)
+
+    def test_unverifiable_token_fails_closed(self):
+        text = desk.check_token("A" * 44, checker=self._StubChecker(None),
+                                config=self.CANNED_CONFIG)
+        self.assertIn("COULD NOT VERIFY", text)
+        self.assertIn("fail closed", text)
+        self.assertNotIn("CLEAN", text)
+
+    def test_invalid_address_rejected(self):
+        text = desk.check_token("not an address",
+                                checker=self._StubChecker(self.CLEAN_REPORT),
+                                config=self.CANNED_CONFIG)
+        self.assertIn("doesn't look like a Solana mint address", text)
+
+    def test_validate_mint_address(self):
+        self.assertTrue(desk.validate_mint_address("A" * 44))
+        self.assertTrue(desk.validate_mint_address("DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB959"))
+        self.assertFalse(desk.validate_mint_address("short"))
+        self.assertFalse(desk.validate_mint_address("A" * 45))
+        self.assertFalse(desk.validate_mint_address("0" * 44))  # 0 not base58
+        self.assertFalse(desk.validate_mint_address("O" * 44))  # O not base58
+        self.assertFalse(desk.validate_mint_address("A" * 22 + " " + "A" * 21))  # inner space
+        self.assertFalse(desk.validate_mint_address(""))
+
+
+class DeskWalletTests(unittest.TestCase):
+    """Wallet view + execution-mode label + smart-wallet watchlist."""
+
+    class _StubRPC:
+        def __init__(self, ok, lamports):
+            self._ok, self._lamports = ok, lamports
+        def get_balance(self, pubkey):
+            return self._ok, self._lamports
+
+    PAPER_CONFIG = {"execution": {"enabled": False, "dry_run": True},
+                    "chains": {"solana_rpc_url": "https://example.invalid"},
+                    "smart_wallets": {"watchlist": []}}
+
+    def test_execution_mode_label(self):
+        self.assertTrue(desk.execution_mode_label({}).startswith("PAPER"))
+        self.assertTrue(desk.execution_mode_label(self.PAPER_CONFIG).startswith("PAPER"))
+        self.assertTrue(desk.execution_mode_label(
+            {"execution": {"enabled": True, "dry_run": True}}).startswith("DRY-RUN"))
+        self.assertTrue(desk.execution_mode_label(
+            {"execution": {"enabled": True, "dry_run": False}}).startswith("LIVE"))
+
+    def test_format_wallet_shows_address_balance_mode(self):
+        text = desk.format_wallet(config=self.PAPER_CONFIG,
+                                  rpc=self._StubRPC(True, 2_500_000_000))
+        self.assertIn(desk.HOT_WALLET_ADDRESS, text)
+        self.assertIn("2.5000 SOL", text)
+        self.assertIn("PAPER", text)
+        self.assertIn("plain transfer", text)
+        self.assertIn("cannot enable live trading", text)
+
+    def test_format_wallet_rpc_failure_is_plain(self):
+        text = desk.format_wallet(config=self.PAPER_CONFIG,
+                                  rpc=self._StubRPC(False, None))
+        self.assertIn("unknown right now", text)
+        self.assertIn(desk.HOT_WALLET_ADDRESS, text)
+
+    def test_smart_wallet_watchlist_empty(self):
+        text = desk.format_smart_wallet_watchlist(config=self.PAPER_CONFIG)
+        self.assertIn("none yet", text)
+        self.assertIn("main chat", text)
+        self.assertIn("never a private key", text)
+
+    def test_smart_wallet_watchlist_lists_addresses(self):
+        cfg = {"smart_wallets": {"watchlist": [
+            "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"]}}
+        text = desk.format_smart_wallet_watchlist(config=cfg)
+        self.assertIn("7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", text)
+        self.assertNotIn("none yet", text)
+
+    def test_today_scan_summary(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            db_copy = Path(tmp) / "desk.db"
+            shutil.copy(REAL_DB, db_copy)
+            import sqlite3
+            today = datetime.now(timezone.utc).date().isoformat()
+            conn = sqlite3.connect(str(db_copy))
+            conn.execute("DELETE FROM decisions WHERE substr(ts, 1, 10) = ?",
+                         (today,))
+            rows = [
+                ("scout", "scout", "SCAN", "found 10 launches"),
+                ("rug_checker", "AAA", "DEAD", "mint not renounced"),
+                ("rug_checker", "BBB", "DEAD", "low liquidity"),
+                ("rug_checker", "CCC", "CLEAN", "risk_score=5"),
+                ("sniper", "CCC", "BUY", "paper buy"),
+            ]
+            for agent, token, decision, reasoning in rows:
+                conn.execute(
+                    "INSERT INTO decisions (ts, agent, token, decision, reasoning) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (f"{today}T10:00:00+00:00", agent, token, decision, reasoning))
+            conn.commit()
+            conn.close()
+            s = desk.today_scan_summary(db_path=db_copy)
+            self.assertEqual(s, {"scanned": 10, "checked": 3,
+                                 "killed": 2, "bought": 1})
+        finally:
+            shutil.rmtree(tmp, True)
+
+    def test_today_scan_summary_missing_db(self):
+        s = desk.today_scan_summary(db_path=Path(tempfile.mkdtemp()) / "nope.db")
+        self.assertEqual(s, {"scanned": 0, "checked": 0, "killed": 0, "bought": 0})
+
+
+class WalletKeyExportTests(unittest.TestCase):
+    """Key export: base58 encoding, fail-closed reads. Uses a THROWAWAY
+    generated keypair in a temp file — never the real key file."""
+
+    def _write_key_file(self, keypair):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = Path(tmp) / "solana-key.json"
+        import json as _json
+        path.write_text(_json.dumps(list(bytes(keypair.to_bytes()))),
+                        encoding="utf-8")
+        return path
+
+    def test_base58_encode_known_vectors(self):
+        self.assertEqual(desk.base58_encode(b""), "")
+        self.assertEqual(desk.base58_encode(b"\x00\x00\x01"), "112")
+        self.assertEqual(desk.base58_encode(b"hello world"), "StV1DL6CwTryKyV")
+
+    def test_read_key_roundtrip_and_pubkey_check(self):
+        from solders.keypair import Keypair
+        kp = Keypair()
+        path = self._write_key_file(kp)
+        with patch.object(desk, "HOT_WALLET_ADDRESS", str(kp.pubkey())):
+            key = desk.read_wallet_key_base58(key_file=path)
+        # 64-byte secret base58-encodes to 87-88 chars, base58 alphabet.
+        self.assertIn(len(key), (87, 88))
+        self.assertRegex(key, r"^[1-9A-HJ-NP-Za-km-z]+$")
+
+    def test_read_key_refuses_mismatched_wallet(self):
+        from solders.keypair import Keypair
+        path = self._write_key_file(Keypair())
+        # HOT_WALLET_ADDRESS is the real desk wallet, not this keypair.
+        with self.assertRaises(ValueError):
+            desk.read_wallet_key_base58(key_file=path)
+
+    def test_read_key_refuses_wrong_length(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = Path(tmp) / "k.json"
+        path.write_text("[1, 2, 3]", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            desk.read_wallet_key_base58(key_file=path)
+
+    def test_help_has_simple_guide(self):
+        for needle in ("Simple guide", "Copy your wallet address",
+                       "Send SOL", "Auto-buy", "Stop:", "Withdraw:",
+                       "Import Private Key", "My wallet key"):
+            self.assertIn(needle, bot.HELP_TEXT)
+
+
+class WalletKeyFlowTests(unittest.IsolatedAsyncioTestCase):
+    """Tap Wallet → My wallet key → warning → Yes → code block +
+    auto-delete scheduled. Other chats get nothing."""
+
+    def setUp(self):
+        self._env = patch.dict(os.environ, {"TELEGRAM_ALLOWED_CHAT_ID": str(ALLOWED_CHAT)})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+    async def test_key_button_shows_warning_not_key(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:key")
+        with patch.object(desk, "read_wallet_key_base58") as read:
+            await bot.on_menu_callback(update, make_context())
+        read.assert_not_called()  # nothing read before confirmation
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertIn("Anyone with this key controls the funds", text)
+        data = [b.callback_data for row in
+                update.callback_query.edit_message_text.call_args[1]
+                ["reply_markup"].inline_keyboard for b in row]
+        self.assertEqual(data, ["menu:key_confirm", "menu:wallet"])
+
+    async def test_key_confirm_sends_code_block_and_schedules_delete(self):
+        fake_key = "5" + "x" * 86
+        update = make_callback_update(ALLOWED_CHAT, "menu:key_confirm")
+        ctx = make_context()
+        ctx.bot.send_message = AsyncMock(
+            return_value=SimpleNamespace(message_id=4242))
+        ctx.bot.delete_message = AsyncMock()
+        with patch.object(desk, "read_wallet_key_base58",
+                          return_value=fake_key), \
+             patch.object(bot, "KEY_AUTO_DELETE_SECS", 0):
+            await bot.on_menu_callback(update, ctx)
+            import asyncio
+            await asyncio.sleep(0.05)  # let the auto-delete task run
+        ctx.bot.send_message.assert_awaited_once()
+        sent_text = ctx.bot.send_message.call_args[1]["text"]
+        self.assertIn(f"```\n{fake_key}\n```", sent_text)
+        self.assertIn("Never share it", sent_text)
+        ctx.bot.delete_message.assert_awaited_once_with(
+            chat_id=ALLOWED_CHAT, message_id=4242)
+
+    async def test_key_confirm_read_failure_shows_nothing(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:key_confirm")
+        ctx = make_context()
+        with patch.object(desk, "read_wallet_key_base58",
+                          side_effect=ValueError("mismatch")):
+            await bot.on_menu_callback(update, ctx)
+        ctx.bot.send_message.assert_not_called()
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertIn("Nothing was shown", text)
+
+    async def test_key_flow_other_chat_ignored(self):
+        for data in ("menu:key", "menu:key_confirm"):
+            update = make_callback_update(OTHER_CHAT, data)
+            ctx = make_context()
+            with patch.object(desk, "read_wallet_key_base58") as read:
+                await bot.on_menu_callback(update, ctx)
+            read.assert_not_called()
+            ctx.bot.send_message.assert_not_called()
+            update.callback_query.edit_message_text.assert_not_called()
+
+    async def test_wallet_view_has_key_button(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:wallet")
+        with patch.object(desk, "format_wallet", return_value="👛 W"):
+            await bot.on_menu_callback(update, make_context())
+        data = [b.callback_data for row in
+                update.callback_query.edit_message_text.call_args[1]
+                ["reply_markup"].inline_keyboard for b in row]
+        self.assertEqual(data, ["menu:key", "menu:menu"])
 
 
 if __name__ == "__main__":

@@ -35,10 +35,14 @@ from tools import JupiterPrice
 from tools.paper_trade import PaperTrader
 from tools.real_trade import SOL_MINT, RealTrader
 
+from datetime import datetime, timezone
+
 TOKEN = "NeonCat"
 SYMBOL = "NEON"
 MINT = "NEON1111111111111111111111111111111111111111"
-TODAY = "2026-12-03"
+# Must match RealTrader._today() (UTC date); a hardcoded date breaks the
+# suite the morning after it was written.
+TODAY = datetime.now(timezone.utc).date().isoformat()
 FAKE_SIG = "5FakeSignature11111111111111111111111111111111111111111111111111"
 
 
@@ -153,7 +157,7 @@ class RealTradeTestBase(unittest.TestCase):
 
     def _clean_report(self):
         self.store.save_rug_report(TOKEN, TODAY, {
-            "token": TOKEN, "status": "CLEAN", "reasons": [],
+            "token": TOKEN, "address": MINT, "status": "CLEAN", "reasons": [],
             "risk_score": 0,
             "details": {"mint_renounced": True, "lp_locked": True,
                         "top_holder_pct": 0.1, "deployer_pct": 0.0}})
@@ -249,7 +253,7 @@ class TestGates(RealTradeTestBase):
     def test_veto_blocks_real_buy(self, mock_get, mock_post):
         """A DEAD Rug Checker verdict blocks the buy before any HTTP call."""
         self.store.save_rug_report(TOKEN, TODAY, {
-            "token": TOKEN, "status": "DEAD", "reasons": ["mint not renounced"],
+            "token": TOKEN, "address": MINT, "status": "DEAD", "reasons": ["mint not renounced"],
             "risk_score": 90,
             "details": {"mint_renounced": False, "lp_locked": False,
                         "top_holder_pct": 0.45, "deployer_pct": 0.35}})

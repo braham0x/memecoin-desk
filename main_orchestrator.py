@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from agents import Analyst, RiskManager, RugChecker, Scout, Sniper, WhaleWatcher  # noqa: E402
 from llm.client import BrainClient  # noqa: E402
 from state.store import Store  # noqa: E402
-from tools import DexScreener, JupiterPrice, PaperTrader, RealTrader, SmartWalletTracker, SolanaRPC  # noqa: E402
+from tools import DexScreener, JupiterPrice, PaperTrader, RealTrader, RugCheck, SmartWalletTracker, SolanaRPC  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("orchestrator")
@@ -116,6 +116,7 @@ class Desk:
         self.llm = BrainClient(self.config)
         rpc = SolanaRPC(self.config["chains"]["solana_rpc_url"])
         dex = DexScreener(self.config["chains"]["dexscreener_api_base"])
+        rugcheck = RugCheck()
         prices = JupiterPrice(self.config["chains"]["jupiter_price_api"])
         tracker = SmartWalletTracker(rpc, prices, self.config["smart_wallets"]["watchlist"])
         ex = self.config.get("execution", {}) or {}
@@ -137,7 +138,7 @@ class Desk:
         kw = {"config": self.config, "store": self.store, "llm": self.llm,
               "rules_path": rules}
         self.scout = Scout(dex=dex, **kw)
-        self.rug = RugChecker(rpc=rpc, dex=dex, **kw)
+        self.rug = RugChecker(rpc=rpc, dex=dex, rugcheck=rugcheck, **kw)
         self.whale = WhaleWatcher(tracker=tracker, **kw)
         self.sniper = Sniper(trader=trader, prices=prices, **kw)
         self.risk = RiskManager(trader=trader, prices=prices, **kw)
@@ -171,7 +172,10 @@ class Desk:
             if demo:
                 payload["mock_rug"] = DEMO_RUG[launch["address"]]
             report = self.rug.run(payload)
-            rug_reports[launch["token"]] = report
+            # Handoff dicts are keyed by mint ADDRESS, not symbol: two
+            # different mints can share a symbol (e.g. two "Retail"s in
+            # one day's scan) and a symbol key would silently merge them.
+            rug_reports[launch["address"]] = report
             if report["status"] == "CLEAN":
                 clean.append(launch)
             else:
@@ -184,17 +188,17 @@ class Desk:
             if demo:
                 payload["mock_whales"] = DEMO_WHALES.get(launch["address"], [])
             ww = self.whale.run(payload)
-            whale_scores[launch["token"]] = ww
+            whale_scores[launch["address"]] = ww
         handoffs["whale_watcher"] = whale_scores
 
         sniper_outs = {}
         for launch in clean:
             payload = {"token": launch["token"], "symbol": launch["symbol"],
                        "address": launch["address"], "date": date,
-                       "whale_score": whale_scores[launch["token"]]["score"]}
+                       "whale_score": whale_scores[launch["address"]]["score"]}
             if demo:
                 payload["mock_price"] = DEMO_PRICES.get(launch["address"])
-            sniper_outs[launch["token"]] = self.sniper.run(payload)
+            sniper_outs[launch["address"]] = self.sniper.run(payload)
         handoffs["sniper"] = sniper_outs
 
         risk_payload = {"mock_prices": DEMO_RISK_PRICES} if demo else {}

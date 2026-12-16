@@ -1,22 +1,27 @@
 # Memecoin Desk — Telegram Bot
 
-Use the desk from Telegram. **Paper mode only** — the bot reads the
-desk's state and can trigger a paper run. There is no real-trading
-code anywhere in this project, and the bot refuses anything asking
-for real trades, real money, or keys.
+Use the desk from Telegram. **Read-only, plus one run trigger** — the
+bot reads the desk's state, runs ad-hoc safety checks, and can trigger
+a desk run. It never flips execution flags, arms live trading, or
+moves funds: arming stays a deliberate step in the main chat, and the
+run it triggers follows whatever mode `config.yaml` says.
 
 Bot: **@ShikamaruInoueBot** ("Naruto", id 9051591799).
 
 ## What it does
 
-| Command | What you get |
-|---|---|
-| `/start` | Greeting + what the bot can do |
-| `/status` | Open paper positions, entry/peak, realised paper P&L |
-| `/run` | Run today's scan now (live APIs, paper, ~2 min; max 1 per 30 min) |
-| `/watchlist` | Tomorrow's watchlist from the Analyst's latest report |
-| `/decisions` | Last 10 agent decisions |
-| `/help` | Command list |
+Tap a button on the main menu (`/start`) — no commands needed.
+Every button has a `/command` alias that does the same thing.
+
+| Button | Command | What you get |
+|---|---|---|
+| 📊 Status | `/status` | Open positions, entry/peak, realised P&L, execution mode, today's scan (scanned / killed / bought) |
+| ▶️ Run desk | `/run` | Run today's scan now (live APIs, ~2 min; max 1 per 30 min); reports when it finishes |
+| 📝 Decisions | `/decisions` | Last 10 agent decisions |
+| 👀 Watchlist | `/watchlist` | Smart-money wallets tracked + tomorrow's watchlist from the Analyst |
+| 🔍 Check a token | — | Paste a Solana mint address; the desk's Rug Checker runs on it live and replies CLEAN or DEAD with risk score, LP lock %, top holder %, liquidity, mint/freeze authority. Nothing is bought or sold. |
+| 👛 Wallet | — | Hot wallet address, live SOL balance, execution mode, how to fund it |
+| ❓ Help | `/help` | Button + command list |
 
 Demo data is labelled: the `--demo-day` test run left a mock NeonCat
 position and $550 of mock P&L in the DB. `/status` marks those rows
@@ -113,9 +118,13 @@ On a first failure it retries once with a fresh surrogate.
 - A pasted token-like string (or a pasted surrogate) is refused,
   never stored or logged.
 - Any message asking for real trading / real money / keys is refused.
+- The bot never flips execution flags, arms live trading, or moves
+  funds. A token check only reads (RugCheck + DexScreener + RPC) and
+  writes nothing to the desk DB. The run it triggers follows whatever
+  mode `config.yaml` says.
 - `/run` is rate-limited to one run per 30 minutes, with a lock so two
   runs can't overlap. The run itself is `./run-live.sh run` — live
-  APIs, paper mode, exactly what the CLI does.
+  APIs, exactly what the CLI does.
 - The bot only logs command names + chat ids, never message text.
 - The bot reads the desk DB read-only (`mode=ro`) — it cannot change
   positions, trades, or decisions.

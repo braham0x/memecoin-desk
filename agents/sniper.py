@@ -57,8 +57,10 @@ class Sniper(AgentBase):
             self.log_decision(token, "SKIP", reason)
             return out
 
-        # Gate 1 — re-check the Rug Checker verdict stored TODAY.
-        report = self.store.get_rug_report(token, date)
+        # Gate 1 — re-check the Rug Checker verdict stored TODAY, looked
+        # up by mint ADDRESS, not symbol: two different mints can share
+        # a symbol, and a symbol lookup could return the wrong verdict.
+        report = self.store.get_rug_report(address or token, date)
         if report is None:
             return skip("no Rug Checker report for today; refusing to buy")
         if report.get("status") != "CLEAN":

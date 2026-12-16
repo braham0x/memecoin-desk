@@ -53,12 +53,13 @@ CREATE TABLE IF NOT EXISTS decisions (
     extra_json TEXT
 );
 CREATE TABLE IF NOT EXISTS rug_reports (
-    token TEXT NOT NULL,
+    token TEXT NOT NULL,        -- display symbol/name (not unique: symbols collide)
+    address TEXT NOT NULL,      -- mint address: the real identity, unique per token
     date TEXT NOT NULL,
     status TEXT NOT NULL,        -- CLEAN | DEAD
     risk_score INTEGER NOT NULL,
     report_json TEXT NOT NULL,
-    PRIMARY KEY (token, date)
+    PRIMARY KEY (address, date)
 );
 """
 
@@ -81,6 +82,36 @@ class Store:
         for col in ("quantity", "remaining_qty"):
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE positions ADD COLUMN {col} REAL NOT NULL DEFAULT 0")
+        # Migration: rug_reports used to be keyed by (token symbol, date).
+        # Symbols collide across mints (two different tokens can both be
+        # called "Retail"), so one verdict overwrote the other. Rebuild
+        # keyed by (mint address, date). Old rows have no address in
+        # their JSON, so they are backfilled with their symbol — distinct
+        # per (token, date) under the old key, so no collisions.
+        rug_cols = [r[1] for r in self.conn.execute("PRAGMA table_info(rug_reports)")]
+        if "address" not in rug_cols:
+            old_rows = self.conn.execute(
+                "SELECT token, date, status, risk_score, report_json FROM rug_reports"
+            ).fetchall()
+            self.conn.execute(
+                "CREATE TABLE rug_reports_new ("
+                " token TEXT NOT NULL, address TEXT NOT NULL,"
+                " date TEXT NOT NULL, status TEXT NOT NULL,"
+                " risk_score INTEGER NOT NULL, report_json TEXT NOT NULL,"
+                " PRIMARY KEY (address, date))")
+            for r in old_rows:
+                try:
+                    addr = json.loads(r["report_json"]).get("address") or r["token"]
+                except (ValueError, TypeError):
+                    addr = r["token"]
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO rug_reports_new"
+                    " (token, address, date, status, risk_score, report_json)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (r["token"], addr, r["date"], r["status"],
+                     r["risk_score"], r["report_json"]))
+            self.conn.execute("DROP TABLE rug_reports")
+            self.conn.execute("ALTER TABLE rug_reports_new RENAME TO rug_reports")
         self.conn.commit()
 
     # ------------------------------------------------------------- decisions
@@ -111,18 +142,32 @@ class Store:
 
     # ----------------------------------------------------------- rug reports
     def save_rug_report(self, token: str, date: str, report: dict) -> None:
+        """Store a Rug Checker verdict, keyed by mint address.
+
+        The key is report["address"] when present, else the token symbol
+        (legacy callers/tests). Two mints sharing a symbol must never
+        overwrite each other's verdict.
+        """
+        key = report.get("address") or token
         self.conn.execute(
-            "INSERT OR REPLACE INTO rug_reports (token, date, status, risk_score, report_json)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (token, date, report["status"], report["risk_score"], json.dumps(report)),
+            "INSERT OR REPLACE INTO rug_reports (token, address, date, status, risk_score, report_json)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (token, key, date, report["status"], report["risk_score"], json.dumps(report)),
         )
         self.conn.commit()
 
-    def get_rug_report(self, token: str, date: str) -> dict | None:
+    def get_rug_report(self, key: str, date: str) -> dict | None:
+        """Fetch today's verdict for a mint address (or, for legacy rows
+        saved before addresses were recorded, a token symbol)."""
         row = self.conn.execute(
-            "SELECT report_json FROM rug_reports WHERE token = ? AND date = ?",
-            (token, date),
+            "SELECT report_json FROM rug_reports WHERE address = ? AND date = ?",
+            (key, date),
         ).fetchone()
+        if row is None:
+            row = self.conn.execute(
+                "SELECT report_json FROM rug_reports WHERE token = ? AND date = ?",
+                (key, date),
+            ).fetchone()
         return json.loads(row["report_json"]) if row else None
 
     # ------------------------------------------------------------- positions

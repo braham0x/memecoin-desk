@@ -25,8 +25,11 @@ class DexScreener:
         self.base = base_url.rstrip("/")
 
     def _get(self, path: str) -> tuple[bool, Any]:
+        return self._get_absolute(f"{self.base}{path}")
+
+    def _get_absolute(self, url: str) -> tuple[bool, Any]:
         try:
-            r = requests.get(f"{self.base}{path}", timeout=TIMEOUT)
+            r = requests.get(url, timeout=TIMEOUT)
             if r.status_code == 429:
                 logger.warning("DexScreener rate-limited; backing off")
                 time.sleep(2)
@@ -52,8 +55,15 @@ class DexScreener:
         return True, data.get("pairs", []) or []
 
     def latest_profiles(self) -> tuple[bool, list[dict]]:
-        """Latest token profiles — the closest free feed to 'new launches'."""
-        ok, data = self._get("/token-profiles/latest/v1")
+        """Latest token profiles — the closest free feed to 'new launches'.
+
+        NOTE: this endpoint lives at the API root, not under /latest/dex,
+        so it must not go through _get (which prefixes self.base).
+        The old code built .../latest/dex/token-profiles/latest/v1 and
+        404'd on every live run, so the Scout always saw an empty feed.
+        """
+        root = self.base.removesuffix("/latest/dex")
+        ok, data = self._get_absolute(f"{root}/token-profiles/latest/v1")
         if not ok:
             return False, []
         return True, data if isinstance(data, list) else []

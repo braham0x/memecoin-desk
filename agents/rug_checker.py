@@ -1,14 +1,17 @@
 """Rug Checker (07:00) — MOST IMPORTANT. Absolute veto.
 
 Paranoid safety check. Checks, all from tools / code (never guessed):
-  - mint authority renounced (SPL mint account decode)
+  - mint authority renounced (RugCheck report: mintAuthority null)
   - freeze authority present (a freeze authority is a trap door)
-  - LP lock status (verifiable only via a locker check; unverifiable
-    fails closed in strict mode)
-  - top holder concentration + deployer concentration (on-chain, computed)
+  - LP lock status (RugCheck report markets[].lp.lpLockedPct >= 50
+    or lpBurned counts as locked; pump.fun bonding-curve markets count
+    by their lpLockedPct. NO market data at all still fails closed.)
+  - top holder concentration + deployer concentration (RugCheck
+    topHolders, excluding known AMM / LOCKER accounts and market pool
+    addresses — a bonding curve holding ~97% is not a whale)
   - liquidity depth (DexScreener pair data)
   - honeypot indicators (freeze authority, mint authority, extreme
-    concentration, near-zero liquidity)
+    concentration, near-zero liquidity, RugCheck risks[] / score)
 
 Risk score is computed in code (see _score). Status DEAD if any hard
 rule trips or score > config max_risk_score. If DEAD, the orchestrator
@@ -25,6 +28,7 @@ import logging
 from agents.base import AgentBase, utc_now
 from agents.schemas import validate_rug_checker
 from tools.dexscreener import DexScreener
+from tools.rugcheck import RugCheck
 from tools.solana import SolanaRPC
 
 logger = logging.getLogger(__name__)
@@ -41,10 +45,14 @@ class RugChecker(AgentBase):
     validator = staticmethod(validate_rug_checker)
 
     def __init__(self, config, store, llm, rpc: SolanaRPC, dex: DexScreener,
-                 rules_path=None):
+                 rules_path=None, rugcheck: RugCheck | None = None):
         super().__init__(config, store, llm, rules_path)
         self.rpc = rpc
         self.dex = dex
+        # RugCheck is the single source for mint/freeze authority, LP lock
+        # and holder concentration. A client may be injected (tests);
+        # otherwise a default client is built (no network at construction).
+        self.rugcheck = rugcheck if rugcheck is not None else RugCheck()
 
     # ------------------------------------------------------------- scoring
     def _score(self, checks: dict) -> tuple[int, list[str]]:
@@ -85,6 +93,13 @@ class RugChecker(AgentBase):
                 reasons.append("LP lock status unverifiable via free APIs")
                 if cfg["strict_lp_lock"]:
                     score += 25
+        rc_points = checks.get("rugcheck_risk_points") or 0
+        if rc_points:
+            score += rc_points
+            names = checks.get("rugcheck_risk_names") or []
+            reasons.append("RugCheck flags: "
+                           + (", ".join(names) if names else "risk score elevated")
+                           + f" (+{rc_points})")
         return min(score, 100), reasons
 
     def _verdict(self, checks: dict, score: int) -> str:
@@ -125,14 +140,17 @@ class RugChecker(AgentBase):
             if checks is None:
                 # Tool failure: fail closed.
                 report = self._dead_report(token, date, ["tool failure: could not verify token"])
+                report["address"] = address
                 self.store.save_rug_report(token, date, report)
-                self.log_decision(token, "DEAD", "tool failure; fail closed")
+                self.log_decision(token, "DEAD", "tool failure; fail closed",
+                                  extra={"address": address})
                 return report
 
         score, reasons = self._score(checks)
         status = self._verdict(checks, score)
         report = {
             "token": token,
+            "address": address,
             "status": status,
             "reasons": reasons,
             "risk_score": score,
@@ -141,20 +159,58 @@ class RugChecker(AgentBase):
                 "lp_locked": checks["lp_locked"],
                 "top_holder_pct": checks["top_holder_pct"] if checks["top_holder_pct"] is not None else 0.0,
                 "deployer_pct": checks["deployer_pct"] if checks["deployer_pct"] is not None else 0.0,
+                "rugcheck_score": checks.get("rugcheck_score"),
+                "lp_locked_pct": checks.get("lp_locked_pct"),
+                "top_holder_pct_raw": checks.get("top_holder_pct_raw"),
             },
         }
         brain = self.ask_brain(ROLE, {"token": token, "checks": checks,
                                        "candidate": report, "source": source})
         out = self.merge_with_candidate(report, brain)
+        out["address"] = address
         ok_v, errors = self.validate(out)
         if not ok_v:
-            self.log_decision(token, "DEAD", f"output failed validation ({errors}); fail closed")
+            self.log_decision(token, "DEAD", f"output failed validation ({errors}); fail closed",
+                              extra={"address": address})
             out = self._dead_report(token, date, ["invalid agent output; fail closed"])
+            out["address"] = address
         self.store.save_rug_report(token, date, out)
         self.log_decision(token, out["status"],
                           f"risk_score={out['risk_score']} source={source}; "
-                          f"{'; '.join(out['reasons']) or 'no issues'}")
+                          f"{'; '.join(out['reasons']) or 'no issues'}",
+                          extra={"address": address})
         return out
+
+    def check_mint(self, address: str) -> dict | None:
+        """One-off live check of a mint, without the LLM brain and
+        without writing anything to the store. Returns the same report
+        shape as run(), or None when the tools could not verify the
+        token at all (fail closed). Used by the Telegram bot's
+        Check-a-token flow — the bot is read-only, so an ad-hoc check
+        must not log decisions or move state."""
+        checks = self._live_checks(address, None)
+        if checks is None:
+            return None
+        score, reasons = self._score(checks)
+        status = self._verdict(checks, score)
+        return {
+            "token": checks.get("symbol") or address,
+            "address": address,
+            "status": status,
+            "reasons": reasons,
+            "risk_score": score,
+            "details": {
+                "mint_renounced": checks["mint_renounced"],
+                "freeze_renounced": checks["freeze_renounced"],
+                "lp_locked": checks["lp_locked"],
+                "lp_locked_pct": checks.get("lp_locked_pct"),
+                "top_holder_pct": checks["top_holder_pct"] if checks["top_holder_pct"] is not None else 0.0,
+                "deployer_pct": checks["deployer_pct"] if checks["deployer_pct"] is not None else 0.0,
+                "liquidity_usd": checks["liquidity_usd"],
+                "rugcheck_score": checks.get("rugcheck_score"),
+                "top_holder_pct_raw": checks.get("top_holder_pct_raw"),
+            },
+        }
 
     def _dead_report(self, token: str, date: str, reasons: list[str]) -> dict:
         return {
@@ -164,23 +220,44 @@ class RugChecker(AgentBase):
         }
 
     def _live_checks(self, address: str, deployer: str | None) -> dict | None:
-        ok_mint, mint = self.rpc.get_mint_info(address)
-        if not ok_mint:
+        # RugCheck is the single source for mint/freeze authority, LP lock
+        # and holder concentration. If it has no report for this mint (or
+        # the request fails), fail closed — never fall back to guessing.
+        # Liquidity comes from DexScreener, with RugCheck's
+        # totalMarketLiquidity as fallback when DexScreener has no pair
+        # (bonding-curve tokens it hasn't listed yet); deployer holding
+        # still comes from the RPC, only when a deployer address is supplied.
+        report = self.rugcheck.get_report(address) if self.rugcheck else None
+        if report is None:
             return None
-        ok_hold, hold = self.rpc.holder_analysis(address)
-        ok_pairs, pairs = self.dex.token_pairs(address)
+        rc = RugCheck.summarise(report)
+        ok_pairs, pairs = self.dex.token_pairs(address) if self.dex else (False, [])
         snap = self.dex.pair_snapshot(self.dex.best_solana_pair(pairs)) if ok_pairs and pairs else None
-        lp = self.rpc.check_lp_lock(None)  # no LP mint derivable from free APIs
+        liquidity_usd = snap["liquidity_usd"] if snap else None
+        if liquidity_usd is None:
+            liquidity_usd = rc["total_market_liquidity_usd"]
+        # Display symbol: DexScreener pair first, else RugCheck metadata.
+        symbol = snap["symbol"] if snap else None
+        if not symbol:
+            meta = (report.get("token_extensions") or {}).get("tokenMetadata") or {}
+            if isinstance(meta, dict):
+                symbol = meta.get("symbol") or None
         deployer_pct = None
-        if deployer:
+        if deployer and self.rpc:
             ok_dep, dep = self.rpc.deployer_holding_pct(address, deployer)
             deployer_pct = dep if ok_dep else None
         return {
-            "mint_renounced": bool(mint.get("mint_renounced")),
-            "freeze_renounced": bool(mint.get("freeze_renounced")),
-            "top_holder_pct": hold.get("top_holder_pct") if ok_hold else None,
+            "mint_renounced": rc["mint_authority"] is None,
+            "freeze_renounced": rc["freeze_authority"] is None,
+            "top_holder_pct": rc["top_holder_pct"],
             "deployer_pct": deployer_pct,
-            "liquidity_usd": snap["liquidity_usd"] if snap else None,
-            "lp_locked": bool(lp.get("lp_locked")),
-            "lp_verifiable": bool(lp.get("verifiable")),
+            "liquidity_usd": liquidity_usd,
+            "symbol": symbol,
+            "lp_locked": rc["lp_locked"],
+            "lp_verifiable": rc["lp_verifiable"],
+            "lp_locked_pct": rc["lp_locked_pct"],
+            "rugcheck_score": rc["score_normalised"],
+            "rugcheck_risk_points": rc["risk_points"],
+            "rugcheck_risk_names": rc["risks"],
+            "top_holder_pct_raw": rc["top_holder_pct_raw"],
         }

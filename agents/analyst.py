@@ -60,6 +60,7 @@ class Analyst(AgentBase):
         n_trades = len([t for t in trades if t["side"] == "BUY"])
 
         # Watchlist: CLEAN tokens that were scouted but never bought.
+        # Deduped by mint ADDRESS, not symbol: two mints can share a symbol.
         bought = {t["token"] for t in trades if t["side"] == "BUY"}
         watchlist: list[dict] = []
         seen: set[str] = set()
@@ -67,8 +68,9 @@ class Analyst(AgentBase):
             extra = json.loads(d.get("extra_json") or "{}")
             if d["agent"] == "rug_checker" and d["decision"] == "CLEAN":
                 tok = d["token"]
-                if tok not in bought and tok not in seen:
-                    seen.add(tok)
+                addr = extra.get("address", "") or tok
+                if tok not in bought and addr not in seen:
+                    seen.add(addr)
                     watchlist.append({"token": tok, "address": extra.get("address", ""),
                                       "reason": "passed Rug Checker; not bought today"})
         watchlist = watchlist[:10]

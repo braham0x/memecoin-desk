@@ -245,11 +245,11 @@ class RealTrader:
     def _today(self) -> str:
         return datetime.now(timezone.utc).date().isoformat()
 
-    def _veto_check(self, token: str) -> tuple[bool, str]:
-        """Re-read today's Rug Checker verdict from the store. The veto
-        is absolute: anything but CLEAN refuses the buy. Returns
-        (allowed, reason)."""
-        report = self.store.get_rug_report(token, self._today())
+    def _veto_check(self, address: str) -> tuple[bool, str]:
+        """Re-read today's Rug Checker verdict from the store, by mint
+        address (symbols collide across mints). The veto is absolute:
+        anything but CLEAN refuses the buy. Returns (allowed, reason)."""
+        report = self.store.get_rug_report(address, self._today())
         if report is None:
             return False, "no Rug Checker report for today; refusing to buy"
         if report.get("status") != "CLEAN":
@@ -302,8 +302,8 @@ class RealTrader:
 
         if not self.enabled:
             return refuse("real execution is disabled (paper mode)")
-        # Gate 1 — veto re-check, absolute.
-        allowed, why = self._veto_check(token)
+        # Gate 1 — veto re-check, absolute, by mint address.
+        allowed, why = self._veto_check(address)
         if not allowed:
             return refuse(why)
         # Gate 2 — hard cap / duplicates / max positions / valid price.
