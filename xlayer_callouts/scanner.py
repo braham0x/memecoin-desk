@@ -2,7 +2,7 @@
 """X Layer (chain 196) callout candidate scanner. NO trades, NO posting.
 GeckoTerminal pools + GoPlus token_security. Fail-closed rug veto.
 Braham manually buys ~$1 + posts callout in Pump.fun app (terms ban bot callouts)."""
-import json, sys, time, urllib.request
+import argparse, json, sys, time, urllib.request
 from datetime import datetime, timezone
 
 EXCLUDE = {"USDC","USDT","USD₮0","USDG","WOKB","OKB","WETH","xETH","xBTC","xSOL","PAXGy","DAI"}
@@ -29,7 +29,8 @@ def pools(kind, pages=3):
                 ch1=f(a['price_change_percentage'].get('h1')),ch6=f(a['price_change_percentage'].get('h6')),
                 ch24=f(a['price_change_percentage'].get('h24')),
                 buys=a['transactions']['h1']['buys'],sells=a['transactions']['h1']['sells'],
-                buyers=a['transactions']['h1'].get('buyers',0),created=a.get('pool_created_at')))
+                buyers=a['transactions']['h1'].get('buyers',0),created=a.get('pool_created_at'),
+                age_h=((datetime.now(timezone.utc)-datetime.fromisoformat(a['pool_created_at'].replace('Z','+00:00'))).total_seconds()/3600 if a.get('pool_created_at') else None)))
         time.sleep(0.5)
     return out
 
@@ -43,10 +44,25 @@ def goplus(addr):
 def rug(c):
     """Return (verdict, reasons, score). Fail-closed."""
     reasons=[]; score=100
-    if c['liq']<20000: reasons.append(f"liquidity ${c['liq']:,.0f} < $20k")
-    if not (50000<=c['mcap']<=10000000): reasons.append(f"mcap ${c['mcap']:,.0f} outside $50k-$10M")
-    if c['ch1']>300: reasons.append(f"parabolic +{c['ch1']:.0f}%/1h")
-    if c['vol24']>0 and c['liq']>0 and c['vol24']/c['liq']>30: reasons.append("wash volume/liq >30x")
+    # Low-cap mode (Braham 2026-12-30): tailers need room to profit, $5k-$40k mcap.
+    if c['liq']<4000: reasons.append(f"liquidity ${c['liq']:,.0f} < $4k")
+    if not (5000<=c['mcap']<=40000): reasons.append(f"mcap ${c['mcap']:,.0f} outside $5k-$40k")
+    if c['mcap']>0 and c['liq']/c['mcap']<0.25: reasons.append(f"liq/mcap {c['liq']/c['mcap']:.2f} <0.25 (thin exit)")
+    if c['ch1']>150: reasons.append(f"parabolic +{c['ch1']:.0f}%/1h")
+    if c['ch24']>300: reasons.append(f"already +{c['ch24']:.0f}%/24h (tailers buy top)")
+    nm=(c.get('name') or '').lower()
+    if 'xstock' in nm or nm.startswith('wrapped '): reasons.append("tokenized stock/wrapped, not a meme call")
+    LEGIT={"XDOG":"0x0cc24c51bf89c00c5affbfcf5e856c25ecbdb48e"}
+    if c['symbol'] in LEGIT and c['address'].lower()!=LEGIT[c['symbol']]: reasons.append(f"ticker collision: not legit {c['symbol']} contract")
+    if c['ch1']<-35: reasons.append(f"dumping {c['ch1']:.0f}%/1h")
+    if c['vol24']<10000: reasons.append(f"vol24 ${c['vol24']:,.0f} < $10k (dead)")
+    if c['vol1']<500: reasons.append(f"vol1h ${c['vol1']:,.0f} < $500 (dead)")
+    if c['buys']<10 or c.get('buyers',0)<8: reasons.append(f"only {c['buys']} buys/{c.get('buyers',0)} buyers 1h")
+    if c['sells'] and c['buys']/c['sells']<0.7: reasons.append(f"sell pressure buys/sells {c['buys']}/{c['sells']}")
+    if c['vol24']>0 and c['liq']>0 and c['vol24']/c['liq']>20: reasons.append(f"wash vol24/liq {c['vol24']/c['liq']:.0f}x >20x")
+    if abs(c['ch1'])<1 and c['liq']>0 and c['vol1']/c['liq']>1: reasons.append("flat price + vol1h>liq (wash bots)")
+    age_h=c.get('age_h')
+    if age_h is not None and age_h<2: reasons.append(f"pool age {age_h:.1f}h <2h (sniper/wash window)")
     g=goplus(c['address']); c['goplus']=g
     if not g or g.get('_error'): reasons.append("GoPlus unavailable (fail-closed)"); return "DEAD",reasons,0
     def is1(k): return str(g.get(k,"0"))=="1"
@@ -74,31 +90,35 @@ def rug(c):
 
 def rank(c):
     s=0
-    s+=min(c['liq']/2000,40)                      # liquidity depth
-    s+=15 if 100000<=c['mcap']<=5000000 else 0    # preferred band
-    s+=10 if 0<c['ch1']<80 else (5 if -10<c['ch1']<=0 else 0)
+    s+=20 if 5000<=c['mcap']<=30000 else 8          # preferred $5k-$30k band
+    s+=min(c['liq']/1000,15)                        # exit depth
+    s+=15 if 0<c['ch1']<=60 else (8 if -10<c['ch1']<=0 else 0)
     s+=10 if c['sells'] and c['buys']/max(c['sells'],1)>1.2 else 0
-    s+=min(c['vol1']/5000,15)
-    s+=min(c.get('holders',0)/100,10)
+    s+=min(c.get('buyers',0)/3,15)                  # real buyer breadth
+    s+=min(c['vol1']/1000,10)
+    s-=10 if c['liq']>0 and c['vol24']/c['liq']>12 else 0  # churn/wash smell
     return round(s,1)
 
 if __name__=="__main__":
+    ap=argparse.ArgumentParser(); ap.add_argument("out",nargs="?",default="/tmp/xlayer-scan.json")
+    ap.add_argument("--check",type=int,default=40); args=ap.parse_args()
     seen={}
-    for kind in ("trending_pools","new_pools"):
-        for c in pools(kind):
+    for kind in ("trending_pools","new_pools","pools"):
+        for c in pools(kind,pages=5):
             if c['symbol'] in EXCLUDE or not c['symbol']: continue
             if c['address'] not in seen or c['liq']>seen[c['address']]['liq']: seen[c['address']]=c
-    cands=sorted(seen.values(),key=lambda c:-c['vol24'])[:25]
-    print(f"scanned {len(seen)} unique non-stable tokens, rug-checking top {len(cands)} by volume")
+    low=[c for c in seen.values() if 5000<=c['mcap']<=40000]
+    cands=sorted(low,key=lambda c:-c['vol24'])[:args.check]
+    print(f"scanned {len(seen)} unique non-stable tokens, {len(low)} in $5k-$40k, rug-checking top {len(cands)} by volume")
     results=[]
     for c in cands:
         v,reasons,score=rug(c); c['verdict']=v; c['reasons']=reasons; c['rug_score']=score; c['rank']=rank(c)
         print(f"{c['symbol']:12} liq=${c['liq']:>9,.0f} mcap=${c['mcap']:>10,.0f} vol24=${c['vol24']:>9,.0f} 1h={c['ch1']:+.1f}% holders={c.get('holders','?')} {v} rank={c['rank']} {'; '.join(reasons)}")
         results.append(c); time.sleep(0.4)
-    clean=sorted([c for c in results if c['verdict']=="CLEAN"],key=lambda c:-c['rank'])[:2]
+    clean=sorted([c for c in results if c['verdict']=="CLEAN"],key=lambda c:-c['rank'])[:3]
     out=dict(scanned_at=datetime.now(timezone.utc).isoformat(),profile="@MaxDramaticPig",
              candidates=clean,all_checked=[{k:v for k,v in c.items() if k!='goplus'} for c in results])
-    path=sys.argv[1] if len(sys.argv)>1 else "/tmp/xlayer-scan.json"
+    path=args.out
     json.dump(out,open(path,"w"),indent=1,ensure_ascii=False,default=str)
     print(f"\nCLEAN candidates: {len(clean)} -> {path}")
     for c in clean: print(json.dumps({k:c[k] for k in ('symbol','address','price','mcap','liq','vol24','ch1','holders','rank')},ensure_ascii=False))
