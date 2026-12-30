@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Ink chain (57073) memecoin trader — PAPER mode default, LIVE only with funded wallet + explicit --live.
+
+Rules (Braham): low-cap $5k-$40k Hookit coins, rug veto fail-closed, $1/trade, max 3 open,
+sell half at 3x, cut -50%, trailing stop -35% from peak after 1.5x.
+Paper: simulated fills at real HookitRouterV3 quotes (hook fees+slippage included), paper P/L tracked.
+Live: real swaps via HookitRouterV3 0x163e77A0Ac77dC88c918527038feac6E8AEB80E8 (ETH in/out, ERC20 approve exact for sells).
+Key: env INK_PRIVATE_KEY or file ~/.config/memecoin-desk/ink-key.txt (0600, outside repo). Never logged.
+Buy/sell simulation (router quoteExactIn both ways) required before every buy, paper and live.
+"""
+import argparse, json, os, sys, time, urllib.request
+from datetime import datetime, timezone
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ink_trader.eth import RPC, encode_call, selector, privkey_to_address, sign_eip1559
+
+CHAIN=57073; RPC_URL=os.environ.get("INK_RPC","https://rpc-gel.inkonchain.com")
+ROUTER="0x163e77A0Ac77dC88c918527038feac6E8AEB80E8"
+ZERO="0x"+"0"*40
+FACTORIES={"0x8098ed381d8145682618eb2de779db0d06d4050a","0xa770fdc230ac498563279d00d0519ece7b04f109",
+ "0xd05462d4824a7dc6c7a31f13d6babe84687461ce","0xbab638339a6793f8f7183bd70f7ab02ce825c01a",
+ "0x30889b9cfd9adcd d1af95eba34efce855ed55a97".replace(" ","")}
+HOOKS={"0xcc3481b6dbae518fb710447f8b0c6e67302f3fff","0x86e981ace694567eddf6ea362fc826f0752dffff",
+ "0xe6486ee5c2004d070443b29b5cf4672133523fff","0x3a1a3782808868ff2228b7a0248be416e19fbfff",
+ "0x8c7bcd647cc0a0f c98bee8574d602be5bc9b7fff".replace(" ","")}
+STATE=os.path.join(os.path.dirname(os.path.abspath(__file__)),"state.json")
+CFG=dict(trade_usd=1.0,max_open=3,mcap_min=5000,mcap_max=40000,vol24_min=3000,trades24_min=30,
+         age_h_min=1.0,age_h_max=24*14,top_holder_max_pct=10.0,roundtrip_loss_max_pct=25.0,
+         half_at=3.0,cut_at=0.5,trail_arm=1.5,trail_drop=0.35,slippage_bps=500,gas_reserve_usd=0.50)
+rpc=RPC(RPC_URL)
+def now(): return datetime.now(timezone.utc).isoformat()
+def get(url):
+    req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"memecoin-desk/1.0"})
+    with urllib.request.urlopen(req,timeout=30) as r: return json.load(r)
+
+# ---------- market data ----------
+def hookit_coins(pages=10):
+    coins=[]; eth_usd=None
+    for pg in range(1,pages+1):
+        d=get(f"https://www.hookit.fun/api/launches/light?page={pg}")
+        eth_usd=d.get("ethUsd") or eth_usd; coins+=d.get("pools",[])
+        if pg>=d.get("pages",1): break
+    return coins,eth_usd
+def indexer(addr):
+    try: return get(f"https://www.hookit.fun/api/indexer/v1/tokens/{addr}")
+    except Exception: return {}
+def holders(addr):
+    try: return get(f"https://www.hookit.fun/api/indexer/v1/tokens/{addr}/holders").get("holders",[])
+    except Exception: return []
+def gecko_pool(pool_id):
+    try:
+        d=get(f"https://api.geckoterminal.com/api/v2/networks/ink/pools/{pool_id}")
+        a=d["data"]["attributes"]
+        return dict(liq=float(a.get("reserve_in_usd") or 0),ch1=float(a["price_change_percentage"].get("h1") or 0),
+                    buys1=a["transactions"]["h1"]["buys"],sells1=a["transactions"]["h1"]["sells"])
+    except Exception: return {}
+
+# ---------- router quotes / simulation ----------
+def quote(currency_in,currency_out,amount_in,coin,hint=ZERO):
+    """eth_call simulation through hook; all fees included. Raises on revert (gated/dead/no depth)."""
+    data=encode_call("quoteExactIn(address,address,uint256,(address,uint256,uint8,uint160)[],address,uint256)",
+        [("address",currency_in),("address",currency_out),("uint",int(amount_in)),
+         ("hops",[(coin["factory"],int(coin["launchId"]),0,0)]),("address",hint),("uint",int(time.time())+300)])
+    return int(rpc.eth_call(ROUTER,data),16)
+def simulate_roundtrip(coin,eth_usd,usd=1.0):
+    wei=int(usd/eth_usd*1e18)
+    tokens=quote(ZERO,coin["contractAddress"],wei,coin)
+    if tokens<=0: raise RuntimeError("buy quote zero")
+    back=quote(coin["contractAddress"],ZERO,tokens,coin)
+    return dict(wei_in=wei,tokens_out=tokens,wei_back=back,
+                roundtrip_loss_pct=round((1-back/wei)*100,2))
+
+# ---------- rug module (fail-closed) ----------
+DANGER_SELECTORS={  # function signatures that must not exist on a fixed-supply Hookit coin
+ "mint(address,uint256)":"mintable","pause()":"pausable","setTax(uint256)":"settable tax",
+ "setFees(uint256,uint256)":"settable fees","blacklist(address)":"blacklist",
+ "setBlacklist(address,bool)":"blacklist","excludeFromFee(address,bool)":"fee exclusion control"}
+def rug_check(coin,eth_usd):
+    reasons=[]; info={}
+    if coin.get("quoteAsset")!="ETH": reasons.append(f"quote {coin.get('quoteAsset')} != ETH")
+    if coin.get("factory","").lower() not in FACTORIES: reasons.append("factory not in Hookit v3 allowlist (LP lock unverified)")
+    if coin.get("hooksAddress","").lower() not in HOOKS: reasons.append("hook not in Hookit v3 allowlist")
+    age_h=(time.time()-coin.get("launchedAt",0))/3600; info["age_h"]=round(age_h,1)
+    if age_h<CFG["age_h_min"]: reasons.append(f"age {age_h:.1f}h < {CFG['age_h_min']}h (sniper window)")
+    if age_h>CFG["age_h_max"]: reasons.append(f"age {age_h/24:.0f}d stale")
+    if not (CFG["mcap_min"]<=coin.get("marketCap",0)<=CFG["mcap_max"]): reasons.append(f"mcap ${coin.get('marketCap',0):,.0f} outside $5k-$40k")
+    if coin.get("volume24h",0)<CFG["vol24_min"]: reasons.append(f"vol24 ${coin.get('volume24h',0):,.0f} dead")
+    if coin.get("trades24h",0)<CFG["trades24_min"]: reasons.append(f"trades24 {coin.get('trades24h',0)} dead")
+    if coin.get("change24h",0)>300: reasons.append(f"already +{coin['change24h']:.0f}%/24h (buying top)")
+    if coin.get("change24h",0)<-50: reasons.append(f"dumping {coin['change24h']:.0f}%/24h")
+    idx=indexer(coin["contractAddress"]); info["holders_indexed"]=idx.get("holdersIndexed")
+    if (idx.get("holdersIndexed") or 0)<30: reasons.append(f"holders {(idx.get('holdersIndexed') or 0)} <30")
+    if idx:
+        if idx.get("change1h",0)>150: reasons.append(f"parabolic +{idx['change1h']:.0f}%/1h")
+        if idx.get("change1h",0)<-35: reasons.append(f"dumping {idx['change1h']:.0f}%/1h")
+        info["change1h"]=idx.get("change1h"); info["buy_pct24"]=idx.get("buyPct24h")
+    hs=holders(coin["contractAddress"])
+    if hs:
+        top=max(h.get("pct",0) for h in hs); info["top_holder_pct"]=top
+        if top>CFG["top_holder_max_pct"]: reasons.append(f"top holder {top:.1f}% >10%")
+    else: reasons.append("holder data unavailable (fail-closed)")
+    # bytecode danger scan + supply check via RPC
+    try:
+        code=rpc.call("eth_getCode",[coin["contractAddress"],"latest"])
+        if code in ("0x","0x0"): reasons.append("no contract code")
+        else:
+            for sig,label in DANGER_SELECTORS.items():
+                if selector(sig).hex() in code: reasons.append(f"danger function: {label}")
+        supply=int(rpc.eth_call(coin["contractAddress"],"0x"+selector("totalSupply()").hex()),16)
+        info["supply"]=supply
+        if supply>1_100_000_000*10**18: reasons.append("supply >1.1B (not fixed 1B Hookit)")
+    except Exception as e: reasons.append(f"RPC check failed (fail-closed): {e}")
+    # buy+sell simulation — strongest honeypot/tax proof
+    try:
+        sim=simulate_roundtrip(coin,eth_usd,CFG["trade_usd"]); info["sim"]=sim
+        if sim["roundtrip_loss_pct"]>CFG["roundtrip_loss_max_pct"]:
+            reasons.append(f"roundtrip loss {sim['roundtrip_loss_pct']}% >{CFG['roundtrip_loss_max_pct']}% (tax/slippage/honeypot risk)")
+    except Exception as e: reasons.append(f"buy/sell simulation reverted (fail-closed): {str(e)[:120]}")
+    return ("CLEAN" if not reasons else "DEAD"),reasons,info
+
+def rank(coin,info):
+    s=0; s+=min(coin.get("volume24h",0)/1000,20); s+=min(coin.get("trades24h",0)/20,15)
+    s+=15 if 5000<=coin.get("marketCap",0)<=30000 else 6
+    bp=info.get("buy_pct24") or 50; s+=10 if bp>55 else (4 if bp>45 else 0)
+    s-=min((info.get("sim") or {}).get("roundtrip_loss_pct",25),25)/2
+    return round(s,1)
+
+def scan(check=25):
+    coins,eth_usd=hookit_coins()
+    eth=[c for c in coins if c.get("quoteAsset")=="ETH"]
+    low=[c for c in eth if CFG["mcap_min"]<=c.get("marketCap",0)<=CFG["mcap_max"]
+         and c.get("volume24h",0)>=CFG["vol24_min"] and c.get("trades24h",0)>=CFG["trades24_min"]]
+    low=sorted(low,key=lambda c:-c.get("volume24h",0))[:check]
+    results=[]
+    for c in low:
+        v,reasons,info=rug_check(c,eth_usd)
+        r=dict(symbol=c["ticker"],name=c["name"],address=c["contractAddress"],factory=c["factory"],
+               launchId=c["launchId"],poolId=c.get("poolId"),mcap=round(c["marketCap"]),liq=round(c.get("liquidity",0)),
+               vol24=round(c["volume24h"]),change24h=round(c.get("change24h",0),1),trades24=c["trades24h"],
+               verdict=v,reasons=reasons,rank=rank(c,info),**{k:info[k] for k in info if k!="sim"},
+               sim=info.get("sim"))
+        results.append(r); print(f"{r['symbol']:12} mcap=${r['mcap']:>7,} vol24=${r['vol24']:>7,} 24h={r['change24h']:+.1f}% "
+              f"top={r.get('top_holder_pct','?')}% rt_loss={(r['sim'] or {}).get('roundtrip_loss_pct','?')}% {v} rank={r['rank']} {'; '.join(reasons)}")
+        time.sleep(0.3)
+    clean=sorted([r for r in results if r["verdict"]=="CLEAN"],key=lambda r:-r["rank"])
+    print(f"\nETH=${eth_usd:,.2f} scanned {len(coins)} Hookit coins, {len(eth)} ETH-quoted, checked {len(results)}, CLEAN {len(clean)}")
+    return clean,results,eth_usd
+
+# ---------- state ----------
+def load_state():
+    if os.path.exists(STATE): return json.load(open(STATE))
+    return dict(mode="paper",paper_balance_usd=5.0,paper_realised_usd=0.0,positions=[],history=[])
+def save_state(s): json.dump(s,open(STATE,"w"),indent=1)
+
+# ---------- live executor ----------
+def load_key():
+    k=os.environ.get("INK_PRIVATE_KEY")
+    if k: return k.strip()
+    p=os.path.expanduser("~/.config/memecoin-desk/ink-key.txt")
+    if os.path.exists(p): return open(p).read().strip()
+    return None
+def send_tx(priv,to,value,data,gas_limit=600000):
+    frm=privkey_to_address(priv)
+    nonce=int(rpc.call("eth_getTransactionCount",[frm,"pending"]),16)
+    base=int(rpc.call("eth_getBlockByNumber",["latest",False])["baseFeePerGas"],16)
+    prio=1000; max_fee=base*2+prio
+    try: gas=int(rpc.call("eth_estimateGas",[{"from":frm,"to":to,"value":hex(value),"data":data}]),16)
+    except Exception as e: raise RuntimeError(f"gas estimate reverted (fail-closed): {e}")
+    gas=min(int(gas*1.3),gas_limit)
+    raw=sign_eip1559(priv,CHAIN,nonce,prio,max_fee,gas,to,value,data)
+    txh=rpc.call("eth_sendRawTransaction",[raw])
+    for _ in range(60):
+        rc=rpc.call("eth_getTransactionReceipt",[txh])
+        if rc:
+            if int(rc["status"],16)!=1: raise RuntimeError(f"tx reverted {txh}")
+            return txh,rc
+        time.sleep(1)
+    raise RuntimeError(f"tx not confirmed {txh}")
+def live_buy(priv,coin,eth_usd,usd=1.0):
+    frm=privkey_to_address(priv)
+    bal=int(rpc.call("eth_getBalance",[frm,"latest"]),16)
+    wei=int(usd/eth_usd*1e18); reserve=int(CFG["gas_reserve_usd"]/eth_usd*1e18)
+    if bal<wei+reserve: raise RuntimeError(f"insufficient ETH: {bal/1e18:.6f} < trade+reserve {(wei+reserve)/1e18:.6f}")
+    sim=simulate_roundtrip(coin,eth_usd,usd)  # fail-closed before signing
+    min_out=int(sim["tokens_out"]*(1-CFG["slippage_bps"]/10000))
+    data=encode_call("swapExactIn(address,address,uint256,uint256,(address,uint256,uint8,uint160)[],address,address,uint256)",
+        [("address",ZERO),("address",coin["contractAddress"]),("uint",wei),("uint",min_out),
+         ("hops",[(coin["factory"],int(coin["launchId"]),0,0)]),("address",frm),("address",frm),("uint",int(time.time())+300)])
+    txh,_=send_tx(priv,ROUTER,wei,data)
+    bal_tok=int(rpc.eth_call(coin["contractAddress"],encode_call("balanceOf(address)",[("address",frm)])),16)
+    return dict(tx=txh,wei_in=wei,tokens=bal_tok,sim=sim)
+def live_sell(priv,pos,coin,tokens):
+    frm=privkey_to_address(priv)
+    q=quote(coin["contractAddress"],ZERO,tokens,coin,hint=frm)
+    min_out=int(q*(1-CFG["slippage_bps"]/10000))
+    allow=int(rpc.eth_call(coin["contractAddress"],encode_call("allowance(address,address)",[("address",frm),("address",ROUTER)])),16)
+    if allow<tokens:
+        send_tx(priv,coin["contractAddress"],0,encode_call("approve(address,uint256)",[("address",ROUTER),("uint",tokens)]),gas_limit=200000)
+    data=encode_call("swapExactIn(address,address,uint256,uint256,(address,uint256,uint8,uint160)[],address,address,uint256)",
+        [("address",coin["contractAddress"]),("address",ZERO),("uint",int(tokens)),("uint",min_out),
+         ("hops",[(coin["factory"],int(coin["launchId"]),0,0)]),("address",frm),("address",frm),("uint",int(time.time())+300)])
+    before=int(rpc.call("eth_getBalance",[frm,"latest"]),16)
+    txh,_=send_tx(priv,ROUTER,0,data)
+    after=int(rpc.call("eth_getBalance",[frm,"latest"]),16)
+    return dict(tx=txh,wei_out=max(after-before,0),quote_wei=q)
+
+# ---------- paper / live engine ----------
+def coin_by_address(addr):
+    coins,eth_usd=hookit_coins()
+    for c in coins:
+        if c["contractAddress"].lower()==addr.lower(): return c,eth_usd
+    return None,eth_usd
+def position_value_usd(pos,eth_usd):
+    coin,_=coin_by_address(pos["address"])
+    if not coin: return None,None
+    try:
+        wei=quote(pos["address"],ZERO,pos["tokens"],coin)
+        return wei/1e18*eth_usd,coin
+    except Exception: return None,coin
+
+def run(mode="paper",check=25):
+    s=load_state(); s["mode"]=mode
+    clean,results,eth_usd=scan(check)
+    # exits first
+    for pos in list(s["positions"]):
+        val,coin=position_value_usd(pos,eth_usd)
+        if val is None: print(f"HOLD {pos['symbol']} price unavailable"); continue
+        mult=val/pos["cost_usd"]; pos["peak_mult"]=max(pos.get("peak_mult",mult),mult)
+        print(f"POS {pos['symbol']} value=${val:.2f} {mult:.2f}x peak={pos['peak_mult']:.2f}x")
+        action=None; frac=0
+        if mult>=CFG["half_at"] and not pos.get("half_sold"): action,frac="TAKE_HALF",0.5
+        elif mult<=CFG["cut_at"]: action,frac="CUT",1.0
+        elif pos["peak_mult"]>=CFG["trail_arm"] and mult<=pos["peak_mult"]*(1-CFG["trail_drop"]): action,frac="TRAIL_EXIT",1.0
+        if not action: continue
+        tokens=int(pos["tokens"]*frac)
+        if mode=="live":
+            priv=load_key()
+            if not priv: raise RuntimeError("live mode: no key (INK_PRIVATE_KEY / ~/.config/memecoin-desk/ink-key.txt)")
+            out=live_sell(priv,pos,coin,tokens); proceeds=out["wei_out"]/1e18*eth_usd; tx=out["tx"]
+        else:
+            wei=quote(pos["address"],ZERO,tokens,coin); proceeds=wei/1e18*eth_usd; tx="paper"
+        cost_part=pos["cost_usd"]*frac; pnl=proceeds-cost_part
+        if mode=="paper": s["paper_balance_usd"]+=proceeds; s["paper_realised_usd"]+=pnl
+        s["history"].append(dict(ts=now(),mode=mode,action=action,symbol=pos["symbol"],address=pos["address"],
+                                 frac=frac,proceeds_usd=round(proceeds,4),pnl_usd=round(pnl,4),mult=round(mult,3),tx=tx))
+        print(f"{action} {pos['symbol']} proceeds=${proceeds:.2f} pnl=${pnl:+.2f} tx={tx}")
+        pos["tokens"]-=tokens; pos["cost_usd"]-=cost_part
+        if frac>=1.0 or pos["tokens"]<=0: s["positions"].remove(pos)
+        else: pos["half_sold"]=True
+    # entries
+    open_addrs={p["address"].lower() for p in s["positions"]}
+    for cand in clean:
+        if len(s["positions"])>=CFG["max_open"]: break
+        if cand["address"].lower() in open_addrs: continue
+        coin,_=coin_by_address(cand["address"])
+        if mode=="live":
+            priv=load_key()
+            if not priv: raise RuntimeError("live mode: no key")
+            out=live_buy(priv,coin,eth_usd,CFG["trade_usd"]); tokens=out["tokens"]; tx=out["tx"]
+        else:
+            if s["paper_balance_usd"]<CFG["trade_usd"]: print("paper balance too low"); break
+            sim=simulate_roundtrip(coin,eth_usd,CFG["trade_usd"]); tokens=sim["tokens_out"]; tx="paper"
+            s["paper_balance_usd"]-=CFG["trade_usd"]
+        pos=dict(symbol=cand["symbol"],address=cand["address"],factory=cand["factory"],launchId=cand["launchId"],
+                 tokens=int(tokens),cost_usd=CFG["trade_usd"],entry_mcap=cand["mcap"],entry_ts=now(),
+                 peak_mult=1.0,half_sold=False,mode=mode)
+        s["positions"].append(pos)
+        s["history"].append(dict(ts=now(),mode=mode,action="BUY",symbol=cand["symbol"],address=cand["address"],
+                                 cost_usd=CFG["trade_usd"],tokens=int(tokens),entry_mcap=cand["mcap"],tx=tx))
+        print(f"BUY({mode}) {cand['symbol']} $1 mcap=${cand['mcap']:,} tokens={tokens:,} tx={tx}")
+    save_state(s)
+    print(f"\n[{mode}] open={len(s['positions'])}/{CFG['max_open']} paper_balance=${s['paper_balance_usd']:.2f} "
+          f"paper_realised=${s['paper_realised_usd']:+.2f}")
+    for p in s["positions"]: print(f"  {p['symbol']} cost=${p['cost_usd']:.2f} entry_mcap=${p['entry_mcap']:,} since {p['entry_ts']}")
+    return s,clean,results,eth_usd
+
+if __name__=="__main__":
+    ap=argparse.ArgumentParser(); ap.add_argument("cmd",choices=["scan","run","status"])
+    ap.add_argument("--live",action="store_true",help="REAL money. Only when wallet funded + Braham says go.")
+    ap.add_argument("--check",type=int,default=25); a=ap.parse_args()
+    if a.cmd=="scan": scan(a.check)
+    elif a.cmd=="status":
+        s=load_state(); print(json.dumps(s,indent=1))
+        k=load_key(); print("live key:",("present "+privkey_to_address(k)) if k else "absent (paper only)")
+    else: run("live" if a.live else "paper",a.check)

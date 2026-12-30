@@ -17,3 +17,5 @@ telegram_bot/bot.py.bak
 *.pem
 # OS
 .DS_Store
+
+ink_trader/state.json
