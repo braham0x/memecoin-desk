@@ -1,0 +1,27 @@
+#!/bin/bash
+# Ink paper trader — continuous loop, paper check every 5 minutes.
+# Paper only: never passes --live, no keys, no funding. Run takes ~3.5min;
+# flock in trader.py + timeout 280 prevent overlap. systemd user bus is
+# unavailable on this VM, so watchdog.sh (cron-style check) restarts this.
+set -u
+DIR="$HOME/workspace/memecoin-desk"
+LOG="$DIR/ink_trader/paper_loop.log"
+PIDFILE="$DIR/ink_trader/paper_loop.pid"
+export HTTPS_PROXY=http://hatch-egress-proxy:3128 https_proxy=http://hatch-egress-proxy:3128
+export HTTP_PROXY=http://hatch-egress-proxy:3128 http_proxy=http://hatch-egress-proxy:3128
+export ALL_PROXY=http://hatch-egress-proxy:3128 all_proxy=http://hatch-egress-proxy:3128
+export NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+export SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem
+export REQUESTS_CA_BUNDLE=/run/hatch/egress-tls/ca-bundle.pem
+export CURL_CA_BUNDLE=/run/hatch/egress-tls/ca-bundle.pem
+cd "$DIR" || exit 1
+echo $$ > "$PIDFILE"
+echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') paper_loop started pid=$$ interval=300s mode=paper" >> "$LOG"
+while true; do
+  start=$(date +%s)
+  echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') cycle start" >> "$LOG"
+  timeout 280 .venv/bin/python ink_trader/trader.py run >> "$LOG" 2>&1
+  echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') cycle done exit=$? elapsed=$(( $(date +%s) - start ))s" >> "$LOG"
+  elapsed=$(( $(date +%s) - start ))
+  if [ "$elapsed" -lt 300 ]; then sleep $((300 - elapsed)); fi
+done

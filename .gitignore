@@ -19,3 +19,6 @@ telegram_bot/bot.py.bak
 .DS_Store
 
 ink_trader/state.json
+ink_trader/paper_loop.log
+ink_trader/paper_loop.pid
+ink_trader/run.lock
