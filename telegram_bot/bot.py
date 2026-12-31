@@ -43,6 +43,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -50,7 +51,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import InvalidToken, NetworkError
+from telegram.error import BadRequest, InvalidToken, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -78,6 +79,17 @@ RUN_TIMEOUT_SECS = 900  # a full live-API run takes ~2 minutes; allow 15
 # getUpdates long-poll window as well.
 REQUEST_TIMEOUTS = dict(connect_timeout=15, read_timeout=65,
                         write_timeout=15, pool_timeout=10)
+# getUpdates long-poll window. Must stay well under read_timeout so a
+# slow egress proxy cannot make every poll look like a read timeout.
+POLL_TIMEOUT_SECS = 20
+BOOTSTRAP_RETRIES = 5
+# Sync desk calls run in a thread with a hard cap, so a hung DB/RPC
+# lookup can never freeze the event loop (and with it, polling and
+# every other tap). The thread itself may linger; the handler replies
+# with the fallback instead of going silent.
+DESK_TIMEOUT_SECS = 20
+WALLET_TIMEOUT_SECS = 30
+CHECK_TIMEOUT_SECS = 90
 
 # A Telegram bot token looks like 123456789:AAE... (35 chars after the colon).
 TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{35}\b")
@@ -89,6 +101,89 @@ REAL_TRADE_RE = re.compile(
 )
 
 _RUN_LOCK = asyncio.Lock()
+# Set by our SIGINT/SIGTERM handler so the self-healing main loop can
+# tell "operator stopped us" apart from "polling died, restart".
+_STOP_REQUESTED = False
+
+
+def _is_message_not_modified(err: BaseException) -> bool:
+    return isinstance(err, BadRequest) and \
+        "message is not modified" in str(err).lower()
+
+
+async def _safe_edit(query, text: str, **kwargs) -> bool:
+    """edit_message_text that never raises for the routine failures.
+
+    Tapping the same menu button twice makes Telegram reject the edit
+    with BadRequest "Message is not modified" — that is success (the
+    user already sees exactly this), not an error, and it must never
+    bubble into the error handler or kill polling. Other BadRequest /
+    NetworkError failures are logged (type only, never message text)
+    and swallowed so one failed edit cannot take the bot down."""
+    try:
+        await query.edit_message_text(text, **kwargs)
+        return True
+    except BadRequest as err:
+        if _is_message_not_modified(err):
+            logger.info("edit skipped: message already shows this content")
+        else:
+            logger.warning("edit rejected by Telegram (%s)",
+                           type(err).__name__)
+        return False
+    except NetworkError as err:
+        logger.warning("edit failed on network (%s)", type(err).__name__)
+        return False
+
+
+async def _safe_edit_message(message, text: str, **kwargs) -> bool:
+    """Same as _safe_edit but for a Message we sent (the ack message
+    a command handler edits into its result)."""
+    try:
+        await message.edit_text(text, **kwargs)
+        return True
+    except BadRequest as err:
+        if _is_message_not_modified(err):
+            logger.info("edit skipped: message already shows this content")
+        else:
+            logger.warning("edit rejected by Telegram (%s)",
+                           type(err).__name__)
+        return False
+    except NetworkError as err:
+        logger.warning("edit failed on network (%s)", type(err).__name__)
+        return False
+
+
+async def _call_sync(func, timeout: float, *args):
+    """Run a blocking desk call off the event loop, with a timeout."""
+    return await asyncio.wait_for(asyncio.to_thread(func, *args), timeout)
+
+
+async def _desk_text(func, fallback: str, label: str,
+                     timeout: float | None = None, *args) -> str:
+    """Sync desk formatter -> text, off-loop and time-capped. Any
+    failure (including timeout) yields the fallback, never silence."""
+    try:
+        return await _call_sync(func, timeout or DESK_TIMEOUT_SECS, *args)
+    except Exception as exc:  # noqa: BLE001 - handler must still reply
+        logger.warning("%s failed (%s)", label, type(exc).__name__)
+        return fallback
+
+
+def _format_watchlist_combined() -> str:
+    return (desk.format_smart_wallet_watchlist() + "\n\n"
+            + desk.format_watchlist())
+
+
+async def _ack_then_edit(update: Update, ack_text: str, result_coro,
+                         **edit_kwargs) -> None:
+    """Command path: reply IMMEDIATELY with an ack so Braham always
+    sees the bot heard him, then edit that ack into the result."""
+    ack = await update.message.reply_text(ack_text)
+    text = await result_coro
+    if ack is not None and hasattr(ack, "edit_text"):
+        await _safe_edit_message(ack, text, **edit_kwargs)
+    else:  # ack message unavailable — send the result fresh
+        await update.message.reply_text(text, **edit_kwargs)
 
 # ------------------------------------------------------------ main menu
 # Every service as a tap. Callback data is "menu:<action>"; the
@@ -305,7 +400,10 @@ async def _do_run(chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         await context.bot.send_message(
             chat_id=chat_id,
-            text=desk.summarise_run(handoffs),
+            text=await _desk_text(desk.summarise_run,
+                                  "✅ Desk run finished. See /status.",
+                                  "summarise run", DESK_TIMEOUT_SECS,
+                                  handoffs),
             parse_mode="Markdown",
         )
 
@@ -316,8 +414,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         _log_unregistered(update, "start")
         return
     _log_command(update, "start")
-    await update.message.reply_text(
-        main_menu_text(), reply_markup=MAIN_MENU_MARKUP)
+    # main_menu_text reads config.yaml (sync file I/O) — off-loop.
+    text = await _desk_text(
+        main_menu_text,
+        "👋 Memecoin Desk bot\n\nTap a button below — no commands needed.",
+        "main menu")
+    await update.message.reply_text(text, reply_markup=MAIN_MENU_MARKUP)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -350,12 +452,12 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         _log_unregistered(update, "status")
         return
     _log_command(update, "status")
-    try:
-        text = desk.format_status()
-    except Exception as exc:  # state unreadable — say so, don't crash
-        logger.warning("status failed: %s", exc)
-        text = "Couldn't read desk state right now. Try again later."
-    await update.message.reply_text(text, parse_mode="Markdown")
+    await _ack_then_edit(
+        update, "⏳ Checking desk status…",
+        _desk_text(desk.format_status,
+                   "Couldn't read desk state right now. Try again later.",
+                   "status"),
+        parse_mode="Markdown")
 
 
 async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -363,13 +465,11 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         _log_unregistered(update, "watchlist")
         return
     _log_command(update, "watchlist")
-    try:
-        text = (desk.format_smart_wallet_watchlist() + "\n\n"
-                + desk.format_watchlist())
-    except Exception as exc:
-        logger.warning("watchlist failed: %s", exc)
-        text = "Couldn't read the watchlist right now. Try again later."
-    await update.message.reply_text(text)
+    await _ack_then_edit(
+        update, "⏳ Loading watchlist…",
+        _desk_text(_format_watchlist_combined,
+                   "Couldn't read the watchlist right now. Try again later.",
+                   "watchlist"))
 
 
 async def cmd_decisions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -377,12 +477,11 @@ async def cmd_decisions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         _log_unregistered(update, "decisions")
         return
     _log_command(update, "decisions")
-    try:
-        text = desk.format_decisions()
-    except Exception as exc:
-        logger.warning("decisions failed: %s", exc)
-        text = "Couldn't read decisions right now. Try again later."
-    await update.message.reply_text(text)
+    await _ack_then_edit(
+        update, "⏳ Loading decisions…",
+        _desk_text(desk.format_decisions,
+                   "Couldn't read decisions right now. Try again later.",
+                   "decisions"))
 
 
 async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -437,64 +536,70 @@ async def on_menu_callback(update: Update,
     data = query.data or ""
     logger.info("menu callback %s from chat %s", data,
                 update.effective_chat.id if update.effective_chat else "?")
-    await query.answer()
+    # Immediate ack: the toast fires before any desk work, so a tap
+    # is never met with silence while a slow lookup runs.
+    ack = ("⏳ Working…" if data in ("menu:status", "menu:decisions",
+                                     "menu:watchlist", "menu:wallet",
+                                     "menu:run") else None)
+    try:
+        await query.answer(text=ack)
+    except NetworkError as err:
+        logger.warning("callback ack failed (%s)", type(err).__name__)
     user_data = getattr(context, "user_data", None)
     if user_data is None:
         user_data = {}
 
     if data == "menu:menu":
         user_data.pop("awaiting_mint", None)
-        await query.edit_message_text(
-            main_menu_text(), reply_markup=MAIN_MENU_MARKUP)
+        text = await _desk_text(
+            main_menu_text,
+            "👋 Memecoin Desk bot\n\nTap a button below.",
+            "main menu")
+        await _safe_edit(query, text, reply_markup=MAIN_MENU_MARKUP)
         return
 
     if data == "menu:status":
-        try:
-            text = desk.format_status()
-        except Exception as exc:
-            logger.warning("status failed: %s", exc)
-            text = "Couldn't read desk state right now. Try again later."
-        await query.edit_message_text(
-            text, parse_mode="Markdown", reply_markup=BACK_MARKUP)
+        text = await _desk_text(
+            desk.format_status,
+            "Couldn't read desk state right now. Try again later.",
+            "status")
+        await _safe_edit(query, text, parse_mode="Markdown",
+                         reply_markup=BACK_MARKUP)
         return
 
     if data == "menu:decisions":
-        try:
-            text = desk.format_decisions()
-        except Exception as exc:
-            logger.warning("decisions failed: %s", exc)
-            text = "Couldn't read decisions right now. Try again later."
-        await query.edit_message_text(text, reply_markup=BACK_MARKUP)
+        text = await _desk_text(
+            desk.format_decisions,
+            "Couldn't read decisions right now. Try again later.",
+            "decisions")
+        await _safe_edit(query, text, reply_markup=BACK_MARKUP)
         return
 
     if data == "menu:watchlist":
-        try:
-            text = (desk.format_smart_wallet_watchlist() + "\n\n"
-                    + desk.format_watchlist())
-        except Exception as exc:
-            logger.warning("watchlist failed: %s", exc)
-            text = "Couldn't read the watchlist right now. Try again later."
-        await query.edit_message_text(text, reply_markup=BACK_MARKUP)
+        text = await _desk_text(
+            _format_watchlist_combined,
+            "Couldn't read the watchlist right now. Try again later.",
+            "watchlist")
+        await _safe_edit(query, text, reply_markup=BACK_MARKUP)
         return
 
     if data == "menu:help":
-        await query.edit_message_text(HELP_TEXT, reply_markup=BACK_MARKUP)
+        await _safe_edit(query, HELP_TEXT, reply_markup=BACK_MARKUP)
         return
 
     if data == "menu:wallet":
-        try:
-            text = await asyncio.to_thread(desk.format_wallet)
-        except Exception as exc:
-            logger.warning("wallet failed: %s", exc)
-            text = "Couldn't read the wallet right now. Try again later."
-        await query.edit_message_text(
-            text, parse_mode="Markdown", reply_markup=WALLET_MARKUP)
+        text = await _desk_text(
+            desk.format_wallet,
+            "Couldn't read the wallet right now. Try again later.",
+            "wallet", WALLET_TIMEOUT_SECS)
+        await _safe_edit(query, text, parse_mode="Markdown",
+                         reply_markup=WALLET_MARKUP)
         return
 
     if data == "menu:key":
         # Warning + explicit confirmation before any reveal. Nothing
         # is read from the key file at this step.
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "🔑 Your wallet private key\n\n"
             "⚠️ Anyone with this key controls the funds in this "
             "wallet. Never share it, never paste it into a website, "
@@ -510,11 +615,12 @@ async def on_menu_callback(update: Update,
         # Whitelisted chat only (checked above). Read the key at
         # reveal time only; never log it or the message text.
         try:
-            key = desk.read_wallet_key_base58()
+            key = await _call_sync(desk.read_wallet_key_base58,
+                                   DESK_TIMEOUT_SECS)
         except Exception as exc:
             logger.warning("wallet key reveal failed: %s",
                            type(exc).__name__)
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "Couldn't read the wallet key right now. Nothing was "
                 "shown. Try again later, or ask in the main chat.",
                 reply_markup=WALLET_MARKUP)
@@ -532,7 +638,7 @@ async def on_menu_callback(update: Update,
             parse_mode="Markdown")
         del key  # drop our reference as soon as it is sent
         logger.info("wallet key revealed to whitelisted chat %s", chat_id)
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "🔑 Key sent below. Copy it now — it deletes itself in "
             f"{KEY_AUTO_DELETE_SECS} seconds.",
             reply_markup=WALLET_MARKUP)
@@ -541,7 +647,7 @@ async def on_menu_callback(update: Update,
         return
 
     if data == "menu:inkkey":
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "🔑 Your Ink wallet private key\n\n"
             "⚠️ Anyone with this key controls the funds in the Ink "
             "wallet. Never share it, never paste it into a website, "
@@ -555,10 +661,11 @@ async def on_menu_callback(update: Update,
 
     if data == "menu:inkkey_confirm":
         try:
-            key = desk.read_ink_key_hex()
+            key = await _call_sync(desk.read_ink_key_hex,
+                                   DESK_TIMEOUT_SECS)
         except Exception as exc:
             logger.warning("ink key reveal failed: %s", type(exc).__name__)
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "Couldn't read the Ink wallet key right now. Nothing "
                 "was shown. Try again later, or ask in the main chat.",
                 reply_markup=WALLET_MARKUP)
@@ -575,7 +682,7 @@ async def on_menu_callback(update: Update,
             parse_mode="Markdown")
         del key
         logger.info("ink key revealed to whitelisted chat %s", chat_id)
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "🔑 Ink key sent below. Copy it now — it deletes itself "
             f"in {KEY_AUTO_DELETE_SECS} seconds.",
             reply_markup=WALLET_MARKUP)
@@ -585,7 +692,7 @@ async def on_menu_callback(update: Update,
 
     if data == "menu:check":
         user_data["awaiting_mint"] = True
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "🔍 Check a token\n\n"
             "Paste a Solana mint address (32–44 base58 characters).\n\n"
             "I'll run the desk's Rug Checker on it live and reply with "
@@ -598,25 +705,25 @@ async def on_menu_callback(update: Update,
 
     if data == "menu:run":
         if _RUN_LOCK.locked():
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 "A run is already in progress — I'll report when it "
                 "finishes.", reply_markup=BACK_MARKUP)
             return
         allowed, wait = check_run_allowed()
         if not allowed:
-            await query.edit_message_text(
+            await _safe_edit(query, 
                 f"⏳ Only one run per 30 min — next run available in "
                 f"{wait // 60} min {wait % 60}s.",
                 reply_markup=BACK_MARKUP)
             return
-        await query.edit_message_text(
+        await _safe_edit(query, 
             "🔍 Running today's scan… about 2 minutes. "
             "I'll report back when it's done.",
             reply_markup=BACK_MARKUP)
         asyncio.create_task(_do_run(update.effective_chat.id, context))
         return
 
-    await query.edit_message_text(
+    await _safe_edit(query, 
         "Unknown button — tap 🏠 Main menu to start over.",
         reply_markup=BACK_MARKUP)
 
@@ -632,8 +739,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         text = (update.message.text or "").strip()
         if text.lower() == "cancel":
             user_data.pop("awaiting_mint", None)
+            menu = await _desk_text(main_menu_text,
+                                    "👋 Memecoin Desk bot", "main menu")
             await update.message.reply_text(
-                main_menu_text(), reply_markup=MAIN_MENU_MARKUP)
+                menu, reply_markup=MAIN_MENU_MARKUP)
             return
         if not desk.validate_mint_address(text):
             # Never echo the input back — it may be a mistyped secret.
@@ -647,9 +756,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "🔍 Checking that token with the Rug Checker… "
             "(nothing is bought or sold.)")
         try:
-            result = await asyncio.to_thread(desk.check_token, text)
+            result = await _call_sync(desk.check_token,
+                                      CHECK_TIMEOUT_SECS, text)
         except Exception as exc:
-            logger.warning("token check failed: %s", exc)
+            logger.warning("token check failed (%s)", type(exc).__name__)
             result = ("Couldn't check that token right now — the check "
                       "failed. Try again later.")
         await update.message.reply_text(result, reply_markup=BACK_MARKUP)
@@ -696,11 +806,32 @@ async def _on_polling_error(update: object,
     that is not a NetworkError is a real bug — keep the full
     traceback so it stays visible. Must never raise.
     """
-    err = context.error
-    if isinstance(err, NetworkError):
-        logger.warning("long-poll dropped (%s); retrying", err)
-        return
-    logger.error("bot error: %s", err, exc_info=err)
+    # NOTE ordering: in PTB, BadRequest is a SUBCLASS of NetworkError,
+    # so it must be checked first — otherwise a harmless
+    # "Message is not modified" is mislogged as a dropped long-poll
+    # (exactly what bot.log showed on 2026-12-31).
+    try:
+        err = context.error
+        if _is_message_not_modified(err):
+            logger.info("ignored Message-not-modified (same button "
+                        "tapped twice); polling continues")
+            return
+        if isinstance(err, BadRequest):
+            logger.warning("Telegram rejected a request (BadRequest); "
+                           "polling continues")
+            return
+        if isinstance(err, InvalidToken):
+            logger.error("Telegram rejected the credential; the main "
+                         "loop will re-fetch and rebuild")
+            return
+        if isinstance(err, (NetworkError, TimedOut)):
+            logger.warning("long-poll dropped (%s); retrying",
+                           type(err).__name__)
+            return
+        logger.error("bot error: %s", type(err).__name__,
+                     exc_info=(type(err), err, err.__traceback__))
+    except Exception:  # the error handler itself must never raise
+        logger.warning("error handler failed; polling continues")
 
 
 # ---------------------------------------------------------------------- main
@@ -709,9 +840,16 @@ def _build_app(surrogate: str) -> Application:
     generous timeouts (see REQUEST_TIMEOUTS). The surrogate is passed
     RAW: PTB puts it in the request URL path, where Sentinel swaps it
     for the real token on egress."""
-    request = HTTPXRequest(**REQUEST_TIMEOUTS)
+    # Separate request objects/pools: previously ONE HTTPXRequest
+    # (pool size 1) served both the getUpdates long-poll and every
+    # reply, so a poll in flight starved handler replies until
+    # pool_timeout. Polling gets its own small pool; replies get 8.
+    request = HTTPXRequest(connection_pool_size=8, **REQUEST_TIMEOUTS)
+    updates_request = HTTPXRequest(connection_pool_size=2,
+                                   **REQUEST_TIMEOUTS)
     app = (Application.builder().token(surrogate).request(request)
-           .get_updates_request(request).build())
+           .get_updates_request(updates_request)
+           .concurrent_updates(8).build())
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
@@ -728,7 +866,39 @@ def _build_app(surrogate: str) -> Application:
     return app
 
 
-def main() -> int:
+def _restart_backoff(failures: int) -> float:
+    """2s, 4s, 8s … capped at 60s between polling restarts."""
+    return float(min(60, 2 ** max(1, min(failures, 6))))
+
+
+def _install_stop_handlers() -> None:
+    """SIGINT/SIGTERM = operator stop: flag it, then raise so PTB
+    shuts down gracefully and main() exits instead of restarting.
+    (PTB is told stop_signals=None so it does not overwrite these.)"""
+    def _handler(signum, frame):  # noqa: ANN001 - signal signature
+        global _STOP_REQUESTED
+        _STOP_REQUESTED = True
+        raise KeyboardInterrupt
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _handler)
+        except (ValueError, OSError):
+            pass  # not main thread (tests) — nothing to install
+
+
+def main(_fetch=None, _build=None, _sleep=None,
+         _max_cycles: int | None = None) -> int:
+    """Poll forever and SELF-HEAL: if run_polling returns or raises
+    anything other than an operator stop, log it and rebuild with
+    backoff instead of exiting. Previously a dropped long-poll left
+    the process dead until the 5-min watchdog cron noticed — Braham
+    saw silence and had to come back to the main chat. The watchdog
+    + supervisor remain as outer safety nets for hard crashes.
+    Underscore args are test seams only."""
+    global _RUN_LOCK, _STOP_REQUESTED
+    fetch = _fetch or _fetch_surrogate
+    build = _build or _build_app
+    sleep = _sleep or time.sleep
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -739,6 +909,7 @@ def main() -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     _sanitize_no_proxy()
+    _install_stop_handlers()
     if allowed_chat_id():
         logger.info("Whitelisted chat: %s", allowed_chat_id())
     else:
@@ -747,42 +918,77 @@ def main() -> int:
             "nobody until TELEGRAM_ALLOWED_CHAT_ID is set or the chat id "
             "is written to telegram_bot/allowed_chat_id. Send /start to "
             "the bot and read its chat id from this log.")
-    # Poll forever, rebuilding on a stale surrogate. InvalidToken means
-    # Telegram rejected the credential: re-fetch a fresh surrogate and
-    # retry. Back off between failures so a persistent auth problem
-    # never becomes a tight crash loop.
     failures = 0
-    while True:
-        surrogate = _fetch_surrogate()
+    cycles = 0
+    while not _STOP_REQUESTED:
+        if _max_cycles is not None and cycles >= _max_cycles:
+            return 0
+        cycles += 1
+        surrogate = fetch()
         if surrogate is None:
+            failures += 1
+            delay = 60 if failures < 5 else 600
             logger.error(
                 "No Telegram credential available from the Secure Vault "
-                "(custom.telegram). Retrying in 60s.")
-            time.sleep(60)
-            failures += 1
-            if failures >= 5:
-                logger.error("Credential unavailable 5 times in a row — "
-                             "backing off 10 minutes.")
-                time.sleep(600)
-                failures = 0
+                "(custom.telegram). Retrying in %ss.", delay)
+            sleep(delay)
             continue
-        failures = 0
+        started = time.monotonic()
         try:
-            app = _build_app(surrogate)
+            # run_polling closes its event loop on exit; a fresh loop
+            # (and a fresh run lock) is required before rebuilding.
+            try:
+                asyncio.set_event_loop(asyncio.new_event_loop())
+            except RuntimeError:
+                pass
+            _RUN_LOCK = asyncio.Lock()
+            app = build(surrogate)
             logger.info("Bot starting (polling).")
             # Drop stale updates: a /run queued while the bot was down
-            # must not fire on restart.
-            # Explicit allowed_updates: Telegram remembers the last
-            # getUpdates filter server-side, so a prior message-only
-            # poll would silently drop callback_query (button taps).
+            # must not fire on restart. Explicit allowed_updates:
+            # Telegram remembers the last getUpdates filter
+            # server-side, so a prior message-only poll would
+            # silently drop callback_query (button taps).
             app.run_polling(drop_pending_updates=True,
-                            allowed_updates=Update.ALL_TYPES)
-            return 0
+                            allowed_updates=Update.ALL_TYPES,
+                            timeout=POLL_TIMEOUT_SECS,
+                            poll_interval=0.5,
+                            bootstrap_retries=BOOTSTRAP_RETRIES,
+                            stop_signals=None)
+            if _STOP_REQUESTED:
+                logger.info("Bot stopped by signal; exiting.")
+                return 0
+            failures = failures + 1 if time.monotonic() - started < 300 else 1
+            delay = _restart_backoff(failures)
+            logger.warning(
+                "Polling returned unexpectedly; restarting in %ss "
+                "(self-heal, no watchdog wait).", delay)
+            sleep(delay)
         except InvalidToken:
+            failures += 1
+            delay = _restart_backoff(failures)
             logger.warning(
                 "Telegram rejected the credential (stale surrogate?) — "
-                "re-fetching a fresh one and rebuilding.")
-            time.sleep(10)
+                "re-fetching a fresh one in %ss and rebuilding.", delay)
+            sleep(delay)
+        except (KeyboardInterrupt, SystemExit):
+            if _STOP_REQUESTED:
+                logger.info("Bot stopped by signal; exiting.")
+                return 0
+            failures += 1
+            delay = _restart_backoff(failures)
+            logger.warning("Polling interrupted; restarting in %ss.",
+                           delay)
+            sleep(delay)
+        except Exception as exc:  # noqa: BLE001 - self-heal, never exit
+            failures = failures + 1 if time.monotonic() - started < 300 else 1
+            delay = _restart_backoff(failures)
+            logger.error(
+                "Polling crashed (%s); restarting in %ss "
+                "(self-heal, no watchdog wait).",
+                type(exc).__name__, delay)
+            sleep(delay)
+    return 0
 
 
 if __name__ == "__main__":

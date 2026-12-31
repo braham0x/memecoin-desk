@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from telegram.error import NetworkError
+from telegram.error import BadRequest, InvalidToken, NetworkError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -43,9 +43,10 @@ FAKE_TOKEN = "123456789:" + "A" * 35
 
 def make_update(chat_id: int, text: str = "/start"):
     """A fake Update with an AsyncMock reply_text."""
+    sent = SimpleNamespace(edit_text=AsyncMock())
     message = SimpleNamespace(
         text=text,
-        reply_text=AsyncMock(),
+        reply_text=AsyncMock(return_value=sent),
     )
     return SimpleNamespace(
         effective_chat=SimpleNamespace(id=chat_id),
@@ -173,7 +174,7 @@ class StatusTests(unittest.TestCase):
         text = desk.format_status()
         self.assertIn("NeonCat", text)
         self.assertIn("NEON", text)
-        self.assertIn("$550.00", text)  # mock realised P&L from the demo run
+        self.assertIn("$550.", text)  # mock demo P&L (live DB may add real cents)
         self.assertIn("[DEMO]", text)
         self.assertIn("DEMO DATA", text)
         self.assertIn("not real paper trades", text)
@@ -987,6 +988,141 @@ class InkKeyFlowTests(unittest.IsolatedAsyncioTestCase):
                 await bot.on_menu_callback(update, ctx)
             read.assert_not_called()
             ctx.bot.send_message.assert_not_called()
+
+
+class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    """2026-12-31 silence fix: immediate ack, off-loop desk calls with
+    timeout, Message-not-modified swallowed, BadRequest distinguished
+    from NetworkError, polling self-heal restart."""
+
+    def setUp(self):
+        self._env = patch.dict(os.environ, {"TELEGRAM_ALLOWED_CHAT_ID": str(ALLOWED_CHAT)})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        bot._STOP_REQUESTED = False
+        self.addCleanup(setattr, bot, "_STOP_REQUESTED", False)
+
+    async def test_status_acks_immediately_then_edits_result(self):
+        update = make_update(ALLOWED_CHAT, "/status")
+        with patch.object(desk, "format_status", return_value="📊 STATUS"):
+            await bot.cmd_status(update, make_context())
+        # First (and only) reply is the instant ack…
+        ack_text = update.message.reply_text.call_args[0][0]
+        self.assertIn("Checking", ack_text)
+        # …then that ack message is edited into the real result.
+        sent = update.message.reply_text.return_value
+        sent.edit_text.assert_awaited_once()
+        self.assertEqual(sent.edit_text.call_args[0][0], "📊 STATUS")
+
+    async def test_start_replies_with_menu(self):
+        update = make_update(ALLOWED_CHAT, "/start")
+        await bot.cmd_start(update, make_context())
+        text = update.message.reply_text.call_args[0][0]
+        self.assertIn("Memecoin Desk", text)
+
+    async def test_menu_status_acks_with_toast(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:status")
+        with patch.object(desk, "format_status", return_value="📊 S"):
+            await bot.on_menu_callback(update, make_context())
+        self.assertIn("Working",
+                      update.callback_query.answer.call_args[1]["text"])
+
+    async def test_slow_desk_call_times_out_to_fallback(self):
+        import time as _time
+        update = make_callback_update(ALLOWED_CHAT, "menu:status")
+        with patch.object(bot, "DESK_TIMEOUT_SECS", 0.05), \
+             patch.object(desk, "format_status",
+                          side_effect=lambda: _time.sleep(1) or "late"):
+            await bot.on_menu_callback(update, make_context())
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertIn("Couldn't read desk state", text)
+
+    async def test_message_not_modified_tap_does_not_raise(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:help")
+        update.callback_query.edit_message_text = AsyncMock(side_effect=BadRequest(
+            "Message is not modified: specified new message content "
+            "and reply markup are exactly the same as a current "
+            "content and reply markup of the message"))
+        await bot.on_menu_callback(update, make_context())  # no raise
+
+    async def test_safe_edit_swallows_not_modified(self):
+        query = SimpleNamespace(edit_message_text=AsyncMock(
+            side_effect=BadRequest("Message is not modified: x")))
+        self.assertFalse(await bot._safe_edit(query, "same"))
+
+    async def test_error_handler_distinguishes_bad_request(self):
+        # BadRequest subclasses NetworkError in PTB — it must NOT be
+        # logged as a dropped long-poll.
+        ctx = SimpleNamespace(error=BadRequest(
+            "Message is not modified: specified new message content"))
+        with self.assertLogs("memecoin-desk-bot", level="INFO") as logs:
+            await bot._on_polling_error(None, ctx)
+        joined = "\n".join(logs.output)
+        self.assertIn("Message-not-modified", joined)
+        self.assertNotIn("long-poll dropped", joined)
+
+    async def test_error_handler_other_bad_request(self):
+        ctx = SimpleNamespace(error=BadRequest("chat not found"))
+        with self.assertLogs("memecoin-desk-bot", level="WARNING") as logs:
+            await bot._on_polling_error(None, ctx)
+        joined = "\n".join(logs.output)
+        self.assertIn("BadRequest", joined)
+        self.assertNotIn("long-poll dropped", joined)
+
+    def test_build_app_separate_pools_and_concurrent(self):
+        app = bot._build_app("hsurr:test123")
+        req, updates_req = app.bot._request
+        self.assertIsNot(req, updates_req)
+        self.assertEqual(app.concurrent_updates, 8)
+
+    def test_polling_restart_on_crash_and_return(self):
+        calls = {"build": 0, "poll": 0}
+
+        class FakeApp:
+            def run_polling(self, **kwargs):
+                calls["poll"] += 1
+                assert kwargs["timeout"] == bot.POLL_TIMEOUT_SECS
+                assert kwargs["bootstrap_retries"] == bot.BOOTSTRAP_RETRIES
+                if calls["poll"] == 1:
+                    raise NetworkError("httpx.RemoteProtocolError: dropped")
+                # second cycle: returns unexpectedly -> must restart too
+
+        def fake_build(surrogate):
+            calls["build"] += 1
+            return FakeApp()
+
+        sleeps = []
+        rc = bot.main(_fetch=lambda: "hsurr:test", _build=fake_build,
+                      _sleep=sleeps.append, _max_cycles=3)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["poll"], 3)  # crash + return both restarted
+        self.assertEqual(len(sleeps), 3)
+        self.assertTrue(all(0 < d <= 60 for d in sleeps))
+
+    def test_polling_restart_refetches_on_invalid_token(self):
+        fetches = []
+        polls = {"n": 0}
+
+        class FakeApp:
+            def run_polling(self, **kwargs):
+                polls["n"] += 1
+                if polls["n"] == 1:
+                    raise InvalidToken()
+
+        def fake_fetch():
+            fetches.append(1)
+            return "hsurr:test"
+
+        rc = bot.main(_fetch=fake_fetch, _build=lambda s: FakeApp(),
+                      _sleep=lambda d: None, _max_cycles=2)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fetches), 2)  # fresh surrogate per cycle
+        self.assertEqual(polls["n"], 2)
+
+    def test_backoff_caps_at_60(self):
+        self.assertEqual(bot._restart_backoff(1), 2)
+        self.assertEqual(bot._restart_backoff(3), 8)
+        self.assertEqual(bot._restart_backoff(99), 60)
 
 
 if __name__ == "__main__":
