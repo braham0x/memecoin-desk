@@ -2,13 +2,16 @@
 """Ink chain (57073) memecoin trader — PAPER mode default, LIVE only with funded wallet + explicit --live.
 
 Rules (Braham): low-cap $5k-$40k Hookit coins, rug veto fail-closed, $1/trade, max 3 open,
-sell half at 3x, cut -50%, trailing stop -35% from peak after 1.5x.
+Exit Option A / classic (DEFAULT, original): sell half at 3x, cut -50%, trailing -35% from peak after 1.5x.
+Exit Option B / moon ladder (opt-in only): sell 25% at 3x, 25% at 10x, remaining 50% rides
+trailing -35% from peak, cut -50%. Selectable per run (--exit-option) and stored per position;
+existing positions keep their option unless --apply-exit-option-to-open is also passed.
 Paper: simulated fills at real HookitRouterV3 quotes (hook fees+slippage included), paper P/L tracked.
 Live: real swaps via HookitRouterV3 0x163e77A0Ac77dC88c918527038feac6E8AEB80E8 (ETH in/out, ERC20 approve exact for sells).
 Key: env INK_PRIVATE_KEY or file ~/.config/memecoin-desk/ink-key.txt (0600, outside repo). Never logged.
 Buy/sell simulation (router quoteExactIn both ways) required before every buy, paper and live.
 """
-import argparse, json, os, sys, time, urllib.request
+import argparse, fcntl, json, os, re, sys, time, urllib.request
 from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ink_trader.eth import RPC, encode_call, selector, privkey_to_address, sign_eip1559
@@ -25,7 +28,57 @@ HOOKS={"0xcc3481b6dbae518fb710447f8b0c6e67302f3fff","0x86e981ace694567eddf6ea362
 STATE=os.path.join(os.path.dirname(os.path.abspath(__file__)),"state.json")
 CFG=dict(trade_usd=1.0,max_open=3,mcap_min=5000,mcap_max=40000,vol24_min=3000,trades24_min=30,
          age_h_min=1.0,age_h_max=24*14,top_holder_max_pct=10.0,roundtrip_loss_max_pct=25.0,
-         half_at=3.0,cut_at=0.5,trail_arm=1.5,trail_drop=0.35,slippage_bps=500,gas_reserve_usd=0.50)
+         half_at=3.0,cut_at=0.5,trail_arm=1.5,trail_drop=0.35,slippage_bps=500,gas_reserve_usd=0.50,
+         exit_option=os.environ.get("INK_EXIT_OPTION","A"))  # A=classic default, B=moon ladder opt-in
+EXIT_OPTIONS={
+ "A":dict(name="classic",half_at=3.0,half_frac=0.5,cut_at=0.5,trail_arm=1.5,trail_drop=0.35),
+ "B":dict(name="moon",ladder=[(3.0,0.25),(10.0,0.25)],moonbag_frac=0.5,cut_at=0.5,trail_drop=0.35),
+}
+def normalize_exit_option(v):
+    v=str(v or "A").strip().upper()
+    if v in ("A","CLASSIC"): return "A"
+    if v in ("B","MOON","MOON_LADDER","LADDER"): return "B"
+    raise ValueError(f"unknown exit option {v!r} (use A/classic or B/moon)")
+def migrate_position(pos):
+    """Add exit-option/ladder fields in place; legacy positions default to Option A. History untouched."""
+    pos["exit_option"]=normalize_exit_option(pos.get("exit_option","A"))
+    if "orig_tokens" not in pos:
+        # legacy half_sold means half the original already sold under Option A
+        pos["orig_tokens"]=int(pos["tokens"]*2) if pos.get("half_sold") else int(pos["tokens"])
+    if "orig_cost_usd" not in pos:
+        pos["orig_cost_usd"]=pos["cost_usd"]*2 if pos.get("half_sold") else pos["cost_usd"]
+    if "ladder_stage" not in pos:
+        pos["ladder_stage"]=1 if (pos["exit_option"]=="B" and pos.get("half_sold")) else 0
+    pos.setdefault("half_sold",False)
+    return pos
+def decide_exit(pos,mult):
+    """Pure exit decision. Returns dict(action,tokens,frac,new_stage) or None. frac = of remaining tokens.
+    Option A preserves original priority exactly: half-at-3x, then -50% cut, then trailing.
+    Option B: 25% of ORIGINAL at 3x, another 25% of original at 10x (combined 50% if it gaps
+    straight past 10x), -50% cut anytime, trailing -35% only on the 50% moonbag after stage 2."""
+    migrate_position(pos); opt=EXIT_OPTIONS[pos["exit_option"]]; tokens=int(pos["tokens"])
+    if pos["exit_option"]=="A":
+        if mult>=opt["half_at"] and not pos.get("half_sold"):
+            t=int(tokens*opt["half_frac"]); return dict(action="TAKE_HALF",tokens=t,frac=t/tokens,new_stage=pos["ladder_stage"])
+        if mult<=opt["cut_at"]:
+            return dict(action="CUT",tokens=tokens,frac=1.0,new_stage=pos["ladder_stage"])
+        if pos.get("peak_mult",mult)>=opt["trail_arm"] and mult<=pos["peak_mult"]*(1-opt["trail_drop"]):
+            return dict(action="TRAIL_EXIT",tokens=tokens,frac=1.0,new_stage=pos["ladder_stage"])
+        return None
+    stage=int(pos.get("ladder_stage",0)); ladder=opt["ladder"]
+    if stage<len(ladder) and mult>=ladder[stage][0]:
+        target=stage
+        while target<len(ladder) and mult>=ladder[target][0]: target+=1
+        sell_orig_frac=sum(f for _,f in ladder[stage:target])
+        t=min(tokens,int(pos["orig_tokens"]*sell_orig_frac))
+        names={1:"LADDER_3X",2:"LADDER_10X"}
+        action="LADDER_3X_10X" if target-stage>1 else names[target]
+        return dict(action=action,tokens=t,frac=t/tokens,new_stage=target)
+    if mult<=opt["cut_at"]:
+        return dict(action="CUT",tokens=tokens,frac=1.0,new_stage=stage)
+    if stage>=len(ladder) and mult<=pos.get("peak_mult",mult)*(1-opt["trail_drop"]):
+        return dict(action="TRAIL_EXIT",tokens=tokens,frac=1.0,new_stage=stage)
+    return None
 rpc=RPC(RPC_URL)
 def now(): return datetime.now(timezone.utc).isoformat()
 def get(url):
@@ -88,6 +141,8 @@ def rug_check(coin,eth_usd):
     if coin.get("change24h",0)>300: reasons.append(f"already +{coin['change24h']:.0f}%/24h (buying top)")
     if coin.get("change24h",0)<-50: reasons.append(f"dumping {coin['change24h']:.0f}%/24h")
     idx=indexer(coin["contractAddress"]); info["holders_indexed"]=idx.get("holdersIndexed")
+    info["lore_score"],info["lore_tags"]=lore_score(coin,idx)
+    info["description"]=(coin.get("description") or "")[:200]
     if (idx.get("holdersIndexed") or 0)<30: reasons.append(f"holders {(idx.get('holdersIndexed') or 0)} <30")
     if idx:
         if idx.get("change1h",0)>150: reasons.append(f"parabolic +{idx['change1h']:.0f}%/1h")
@@ -117,10 +172,35 @@ def rug_check(coin,eth_usd):
     except Exception as e: reasons.append(f"buy/sell simulation reverted (fail-closed): {str(e)[:120]}")
     return ("CLEAN" if not reasons else "DEAD"),reasons,info
 
+def lore_score(coin,idx):
+    """Lore/social presence from Hookit metadata (0-20). Presence only, never overrides rug veto."""
+    desc=(coin.get("description") or "").strip(); low=desc.lower(); s=0; tags=[]
+    if coin.get("image"): s+=3; tags.append("image")
+    if len(desc)>=20: s+=4; tags.append("desc")
+    elif desc: s+=2; tags.append("desc-short")
+    if re.search(r"(x\.com|twitter\.com|@\w{3,})",low): s+=5; tags.append("x")
+    if "t.me/" in low or "telegram" in low: s+=4; tags.append("telegram")
+    if re.search(r"https?://(?!x\.com|twitter\.com|t\.me)",low): s+=4; tags.append("website")
+    if idx.get("metadataURI"): s+=2; tags.append("metadata")
+    if idx.get("devBuyCompleted"): s+=2; tags.append("dev-buy")
+    return min(s,20),tags
+def early_score(age_h):
+    """Prefer early-but-not-sniper-window: 1-6h best, decays to 0 by 7d."""
+    if age_h is None: return 0
+    if 1<=age_h<=6: return 15
+    if age_h<=24: return 12
+    if age_h<=72: return 8
+    if age_h<=168: return 4
+    return 0
 def rank(coin,info):
     s=0; s+=min(coin.get("volume24h",0)/1000,20); s+=min(coin.get("trades24h",0)/20,15)
     s+=15 if 5000<=coin.get("marketCap",0)<=30000 else 6
     bp=info.get("buy_pct24") or 50; s+=10 if bp>55 else (4 if bp>45 else 0)
+    s+=early_score(info.get("age_h")); s+=info.get("lore_score",0)
+    holders=info.get("holders_indexed") or 0
+    s+=10 if holders>=200 else (6 if holders>=100 else (3 if holders>=50 else 0))
+    ch1=info.get("change1h") or 0
+    s+=6 if 5<=ch1<=80 else (2 if 0<ch1<5 else 0)  # momentum, not parabolic (vetoed >150)
     s-=min((info.get("sim") or {}).get("roundtrip_loss_pct",25),25)/2
     return round(s,1)
 
@@ -129,7 +209,11 @@ def scan(check=25):
     eth=[c for c in coins if c.get("quoteAsset")=="ETH"]
     low=[c for c in eth if CFG["mcap_min"]<=c.get("marketCap",0)<=CFG["mcap_max"]
          and c.get("volume24h",0)>=CFG["vol24_min"] and c.get("trades24h",0)>=CFG["trades24_min"]]
-    low=sorted(low,key=lambda c:-c.get("volume24h",0))[:check]
+    def pre(c):
+        age_h=(time.time()-c.get("launchedAt",0))/3600
+        return -(min(c.get("volume24h",0),100000)/1000+early_score(age_h)*4
+                 +min(c.get("trades24h",0),500)/10+(10 if 5000<=c.get("marketCap",0)<=30000 else 0))
+    low=sorted(low,key=pre)[:check]
     results=[]
     for c in low:
         v,reasons,info=rug_check(c,eth_usd)
@@ -139,7 +223,7 @@ def scan(check=25):
                verdict=v,reasons=reasons,rank=rank(c,info),**{k:info[k] for k in info if k!="sim"},
                sim=info.get("sim"))
         results.append(r); print(f"{r['symbol']:12} mcap=${r['mcap']:>7,} vol24=${r['vol24']:>7,} 24h={r['change24h']:+.1f}% "
-              f"top={r.get('top_holder_pct','?')}% rt_loss={(r['sim'] or {}).get('roundtrip_loss_pct','?')}% {v} rank={r['rank']} {'; '.join(reasons)}")
+              f"age={r.get('age_h','?')}h lore={r.get('lore_score',0)}{r.get('lore_tags',[])} top={r.get('top_holder_pct','?')}% rt_loss={(r['sim'] or {}).get('roundtrip_loss_pct','?')}% {v} rank={r['rank']} {'; '.join(reasons)}")
         time.sleep(0.3)
     clean=sorted([r for r in results if r["verdict"]=="CLEAN"],key=lambda r:-r["rank"])
     print(f"\nETH=${eth_usd:,.2f} scanned {len(coins)} Hookit coins, {len(eth)} ETH-quoted, checked {len(results)}, CLEAN {len(clean)}")
@@ -147,7 +231,10 @@ def scan(check=25):
 
 # ---------- state ----------
 def load_state():
-    if os.path.exists(STATE): return json.load(open(STATE))
+    if os.path.exists(STATE):
+        s=json.load(open(STATE))
+        for pos in s.get("positions",[]): migrate_position(pos)
+        return s
     return dict(mode="paper",paper_balance_usd=5.0,paper_realised_usd=0.0,positions=[],history=[])
 def save_state(s): json.dump(s,open(STATE,"w"),indent=1)
 
@@ -217,21 +304,39 @@ def position_value_usd(pos,eth_usd):
         return wei/1e18*eth_usd,coin
     except Exception: return None,coin
 
-def run(mode="paper",check=25):
+_LOCK_FH=None
+def acquire_lock():
+    global _LOCK_FH
+    _LOCK_FH=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),"run.lock"),"w")
+    try: fcntl.flock(_LOCK_FH,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError: return False
+    return True
+def run(mode="paper",check=25,exit_option=None,apply_exit_option_to_open=False):
+    if not acquire_lock():
+        print("another ink_trader run in progress (lock held) — skipping, no overlap"); return None
     s=load_state(); s["mode"]=mode
+    run_option=normalize_exit_option(exit_option or CFG["exit_option"])
+    print(f"exit option for NEW positions: {run_option} ({EXIT_OPTIONS[run_option]['name']})"
+          +(" — applying to open positions too" if apply_exit_option_to_open else " — open positions keep their own option"))
+    if apply_exit_option_to_open:
+        for pos in s["positions"]:
+            if pos.get("half_sold") or int(pos.get("ladder_stage",0))>0:
+                print(f"keep {pos['symbol']} on {pos['exit_option']}: partial exit already taken, not switching mid-ladder")
+            elif pos["exit_option"]!=run_option:
+                print(f"switch {pos['symbol']} exit {pos['exit_option']} -> {run_option}")
+                pos["exit_option"]=run_option; pos["ladder_stage"]=0
     clean,results,eth_usd=scan(check)
     # exits first
     for pos in list(s["positions"]):
         val,coin=position_value_usd(pos,eth_usd)
         if val is None: print(f"HOLD {pos['symbol']} price unavailable"); continue
         mult=val/pos["cost_usd"]; pos["peak_mult"]=max(pos.get("peak_mult",mult),mult)
-        print(f"POS {pos['symbol']} value=${val:.2f} {mult:.2f}x peak={pos['peak_mult']:.2f}x")
-        action=None; frac=0
-        if mult>=CFG["half_at"] and not pos.get("half_sold"): action,frac="TAKE_HALF",0.5
-        elif mult<=CFG["cut_at"]: action,frac="CUT",1.0
-        elif pos["peak_mult"]>=CFG["trail_arm"] and mult<=pos["peak_mult"]*(1-CFG["trail_drop"]): action,frac="TRAIL_EXIT",1.0
-        if not action: continue
-        tokens=int(pos["tokens"]*frac)
+        pos["last_value_usd"]=round(val,4); pos["last_mult"]=round(mult,4); pos["last_check_ts"]=now()
+        print(f"POS {pos['symbol']} [{pos['exit_option']}/{EXIT_OPTIONS[pos['exit_option']]['name']}] "
+              f"value=${val:.2f} {mult:.2f}x peak={pos['peak_mult']:.2f}x stage={pos.get('ladder_stage',0)}")
+        decision=decide_exit(pos,mult)
+        if not decision: continue
+        action,frac,tokens=decision["action"],decision["frac"],decision["tokens"]
         if mode=="live":
             priv=load_key()
             if not priv: raise RuntimeError("live mode: no key (INK_PRIVATE_KEY / ~/.config/memecoin-desk/ink-key.txt)")
@@ -241,11 +346,14 @@ def run(mode="paper",check=25):
         cost_part=pos["cost_usd"]*frac; pnl=proceeds-cost_part
         if mode=="paper": s["paper_balance_usd"]+=proceeds; s["paper_realised_usd"]+=pnl
         s["history"].append(dict(ts=now(),mode=mode,action=action,symbol=pos["symbol"],address=pos["address"],
-                                 frac=frac,proceeds_usd=round(proceeds,4),pnl_usd=round(pnl,4),mult=round(mult,3),tx=tx))
+                                 exit_option=pos["exit_option"],ladder_stage=decision["new_stage"],
+                                 frac=round(frac,4),proceeds_usd=round(proceeds,4),pnl_usd=round(pnl,4),mult=round(mult,3),tx=tx))
         print(f"{action} {pos['symbol']} proceeds=${proceeds:.2f} pnl=${pnl:+.2f} tx={tx}")
         pos["tokens"]-=tokens; pos["cost_usd"]-=cost_part
         if frac>=1.0 or pos["tokens"]<=0: s["positions"].remove(pos)
-        else: pos["half_sold"]=True
+        else:
+            pos["ladder_stage"]=decision["new_stage"]
+            if action=="TAKE_HALF": pos["half_sold"]=True
     # entries
     open_addrs={p["address"].lower() for p in s["positions"]}
     for cand in clean:
@@ -262,23 +370,35 @@ def run(mode="paper",check=25):
             s["paper_balance_usd"]-=CFG["trade_usd"]
         pos=dict(symbol=cand["symbol"],address=cand["address"],factory=cand["factory"],launchId=cand["launchId"],
                  tokens=int(tokens),cost_usd=CFG["trade_usd"],entry_mcap=cand["mcap"],entry_ts=now(),
-                 peak_mult=1.0,half_sold=False,mode=mode)
+                 peak_mult=1.0,half_sold=False,mode=mode,exit_option=run_option,ladder_stage=0,
+                 orig_tokens=int(tokens),orig_cost_usd=CFG["trade_usd"],
+                 entry_age_h=cand.get("age_h"),lore_score=cand.get("lore_score"),lore_tags=cand.get("lore_tags"))
         s["positions"].append(pos)
         s["history"].append(dict(ts=now(),mode=mode,action="BUY",symbol=cand["symbol"],address=cand["address"],
-                                 cost_usd=CFG["trade_usd"],tokens=int(tokens),entry_mcap=cand["mcap"],tx=tx))
-        print(f"BUY({mode}) {cand['symbol']} $1 mcap=${cand['mcap']:,} tokens={tokens:,} tx={tx}")
+                                 cost_usd=CFG["trade_usd"],tokens=int(tokens),entry_mcap=cand["mcap"],
+                                 exit_option=run_option,tx=tx))
+        print(f"BUY({mode}) {cand['symbol']} $1 mcap=${cand['mcap']:,} exit={run_option} tokens={tokens:,} tx={tx}")
     save_state(s)
     print(f"\n[{mode}] open={len(s['positions'])}/{CFG['max_open']} paper_balance=${s['paper_balance_usd']:.2f} "
           f"paper_realised=${s['paper_realised_usd']:+.2f}")
-    for p in s["positions"]: print(f"  {p['symbol']} cost=${p['cost_usd']:.2f} entry_mcap=${p['entry_mcap']:,} since {p['entry_ts']}")
+    for p in s["positions"]:
+        v=p.get("last_value_usd"); m=p.get("last_mult")
+        print(f"  {p['symbol']} [{p.get('exit_option','A')}] cost=${p['cost_usd']:.2f} "
+              f"value={'$%.2f'%v if v is not None else '?'} mult={'%.2fx'%m if m is not None else '?'} "
+              f"entry_mcap=${p['entry_mcap']:,} since {p['entry_ts']}")
     return s,clean,results,eth_usd
 
 if __name__=="__main__":
     ap=argparse.ArgumentParser(); ap.add_argument("cmd",choices=["scan","run","status"])
     ap.add_argument("--live",action="store_true",help="REAL money. Only when wallet funded + Braham says go.")
-    ap.add_argument("--check",type=int,default=25); a=ap.parse_args()
+    ap.add_argument("--check",type=int,default=25)
+    ap.add_argument("--exit-option",default=None,choices=["A","B","classic","moon"],
+                    help="A/classic (default, original half-at-3x) or B/moon (25%%@3x,25%%@10x,50%% rides). New positions only unless --apply-exit-option-to-open.")
+    ap.add_argument("--apply-exit-option-to-open",action="store_true",
+                    help="also switch open positions with no partial exit taken to --exit-option")
+    a=ap.parse_args()
     if a.cmd=="scan": scan(a.check)
     elif a.cmd=="status":
         s=load_state(); print(json.dumps(s,indent=1))
         k=load_key(); print("live key:",("present "+privkey_to_address(k)) if k else "absent (paper only)")
-    else: run("live" if a.live else "paper",a.check)
+    else: run("live" if a.live else "paper",a.check,a.exit_option,a.apply_exit_option_to_open)

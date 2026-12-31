@@ -7,16 +7,29 @@ Full live-ready memecoin trader + paper mode. **Paper is default. Live only when
 - Rug veto fail-closed: factory+hook allowlist (LP locked by design), holders ≥30, top holder ≤10%,
   bytecode danger-function scan (mint/pause/setTax/blacklist), fixed ~1B supply,
   buy+sell simulation via HookitRouterV3 quote (roundtrip loss >25% = reject; catches tax/honeypot)
-- $1/trade, max 3 open, sell half at 3x, cut -50%, trailing -35% from peak after 1.5x
+- $1/trade, max 3 open. Two exit options, Braham picks; **default stays Option A until he chooses B**:
+  - **Option A / classic (original, default):** sell half at 3x, cut -50%, trailing -35% from peak after 1.5x
+  - **Option B / moon ladder (opt-in):** sell 25% at 3x, sell 25% at 10x, remaining 50% rides
+    trailing -35% from peak (for 20x/50x/70x), cut -50% anytime. If price gaps straight past 10x,
+    both 25% stages sell together (50% total), moonbag keeps riding.
+  - Selectable per run (`--exit-option A|B`, or env `INK_EXIT_OPTION`) and stored per position
+    (`exit_option`, `ladder_stage`, `orig_tokens`, `orig_cost_usd`). A run's option applies to NEW
+    positions; open positions keep their own option unless `--apply-exit-option-to-open` is also
+    passed (positions with a partial exit already taken are never switched mid-ladder).
+    Paper positions IOI/BEARINK/INKIO stay on Option A unless Braham picks B.
 - GoPlus does not support Ink; Blockscout API unreachable from VM (403) — own rug module above instead.
   Holder/LP data from Hookit indexer + factory/hook provenance.
 
 ## Run
 ```
 .venv/bin/python ink_trader/trader.py scan          # candidates only
-.venv/bin/python ink_trader/trader.py run           # PAPER: exits + entries, P/L in state.json
+.venv/bin/python ink_trader/trader.py run           # PAPER, Option A exits (default)
+.venv/bin/python ink_trader/trader.py run --exit-option B   # PAPER, new positions on moon ladder
+.venv/bin/python ink_trader/trader.py run --exit-option B --apply-exit-option-to-open  # switch open too
 .venv/bin/python ink_trader/trader.py status
+.venv/bin/python -m unittest ink_trader.test_exit_options   # both exit options' logic tests
 .venv/bin/python ink_trader/trader.py run --live    # REAL money — funded wallet + Braham go only
+.venv/bin/python ink_trader/trader.py run --live --exit-option B  # live + moon ladder for new buys
 ```
 Paper fills use real router quotes (hook fees + slippage included). Every would-be buy/sell logged
 with timestamps in `state.json` history (gitignored runtime state).
@@ -31,3 +44,16 @@ with timestamps in `state.json` history (gitignored runtime state).
    swaps via HookitRouterV3 `0x163e77A0Ac77dC88c918527038feac6E8AEB80E8`, exact-amount approvals for sells.
 
 Kill criteria: paper/live bankroll -50% with no 3x = stop; any unsellable buy = pause + rug fix.
+
+## Selection scoring (early + lore, 2026-12-31)
+Pre-filter still $5k–$40k mcap / vol / trades, but candidates are pre-sorted and ranked by
+early+momentum+lore, not raw volume: age 1–6h scores highest (sniper window <1h still vetoed),
+then 6–24h, decaying to 0 by 7d. Lore score 0–20 from Hookit metadata: image, description,
+X/Twitter link, Telegram link, website link, metadataURI, dev-buy completed. Holders, buy%,
+moderate 1h momentum (+5–80%) add; roundtrip loss subtracts. Lore never overrides rug veto.
+
+## Continuous paper loop (every 5 min)
+`ink_trader/paper_loop.sh` runs a paper check every 300s (cycle ~3.5min, `timeout 280`,
+flock in trader.py prevents overlap), logs to `ink_trader/paper_loop.log`, pid in
+`ink_trader/paper_loop.pid`. Paper only — never `--live`. systemd user bus unavailable on
+this VM; `ink_trader/watchdog.sh` restarts the loop if dead (call it from any periodic check).
