@@ -2,8 +2,8 @@
 """Ink chain (57073) memecoin trader — PAPER mode default, LIVE only with funded wallet + explicit --live.
 
 Rules (Braham): low-cap $5k-$40k Hookit coins, rug veto fail-closed, $1/trade, max 3 open,
-Exit Option A / classic (DEFAULT, original): sell half at 3x, cut -50%, trailing -35% from peak after 1.5x.
-Exit Option B / moon ladder (opt-in only): sell 25% at 3x, 25% at 10x, remaining 50% rides
+Exit Option A / classic (original): sell half at 3x, cut -50%, trailing -35% from peak after 1.5x.
+Exit Option B / moon ladder (DEFAULT — Braham picked B 2026-12-31): sell 25% at 3x, 25% at 10x, remaining 50% rides
 trailing -35% from peak, cut -50%. Selectable per run (--exit-option) and stored per position;
 existing positions keep their option unless --apply-exit-option-to-open is also passed.
 Paper: simulated fills at real HookitRouterV3 quotes (hook fees+slippage included), paper P/L tracked.
@@ -29,7 +29,7 @@ STATE=os.path.join(os.path.dirname(os.path.abspath(__file__)),"state.json")
 CFG=dict(trade_usd=1.0,max_open=3,mcap_min=5000,mcap_max=40000,vol24_min=3000,trades24_min=30,
          age_h_min=1.0,age_h_max=24*14,top_holder_max_pct=10.0,roundtrip_loss_max_pct=25.0,
          half_at=3.0,cut_at=0.5,trail_arm=1.5,trail_drop=0.35,slippage_bps=500,gas_reserve_usd=0.50,
-         exit_option=os.environ.get("INK_EXIT_OPTION","A"))  # A=classic default, B=moon ladder opt-in
+         exit_option=os.environ.get("INK_EXIT_OPTION","B"))  # B=moon ladder default (Braham 2026-12-31), A=classic selectable
 EXIT_OPTIONS={
  "A":dict(name="classic",half_at=3.0,half_frac=0.5,cut_at=0.5,trail_arm=1.5,trail_drop=0.35),
  "B":dict(name="moon",ladder=[(3.0,0.25),(10.0,0.25)],moonbag_frac=0.5,cut_at=0.5,trail_drop=0.35),
@@ -393,7 +393,7 @@ if __name__=="__main__":
     ap.add_argument("--live",action="store_true",help="REAL money. Only when wallet funded + Braham says go.")
     ap.add_argument("--check",type=int,default=25)
     ap.add_argument("--exit-option",default=None,choices=["A","B","classic","moon"],
-                    help="A/classic (default, original half-at-3x) or B/moon (25%%@3x,25%%@10x,50%% rides). New positions only unless --apply-exit-option-to-open.")
+                    help="B/moon (default, Braham picked 2026-12-31: 25%%@3x,25%%@10x,50%% rides) or A/classic (original half-at-3x). New positions only unless --apply-exit-option-to-open.")
     ap.add_argument("--apply-exit-option-to-open",action="store_true",
                     help="also switch open positions with no partial exit taken to --exit-option")
     a=ap.parse_args()

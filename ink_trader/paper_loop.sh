@@ -14,13 +14,14 @@ export NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
 export SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem
 export REQUESTS_CA_BUNDLE=/run/hatch/egress-tls/ca-bundle.pem
 export CURL_CA_BUNDLE=/run/hatch/egress-tls/ca-bundle.pem
+export INK_EXIT_OPTION=B  # Braham picked Option B moon ladder 2026-12-31
 cd "$DIR" || exit 1
 echo $$ > "$PIDFILE"
 echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') paper_loop started pid=$$ interval=300s mode=paper" >> "$LOG"
 while true; do
   start=$(date +%s)
   echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') cycle start" >> "$LOG"
-  timeout 280 .venv/bin/python ink_trader/trader.py run >> "$LOG" 2>&1
+  timeout 280 .venv/bin/python ink_trader/trader.py run --exit-option B >> "$LOG" 2>&1
   echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') cycle done exit=$? elapsed=$(( $(date +%s) - start ))s" >> "$LOG"
   elapsed=$(( $(date +%s) - start ))
   if [ "$elapsed" -lt 300 ]; then sleep $((300 - elapsed)); fi
