@@ -1,6 +1,6 @@
 """Minimal Ethereum primitives: Keccak-256, ABI encode, RLP, EIP-1559 signing, JSON-RPC.
 No web3 dependency. Signing uses `cryptography` (already in desk venv). Keys never logged."""
-import json, urllib.request
+import http.client, json, time, urllib.error, urllib.request
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
@@ -128,13 +128,46 @@ def _recover(msg_hash,r,s,v):
     if Q is None: return None
     return "0x"+keccak256(Q[0].to_bytes(32,"big")+Q[1].to_bytes(32,"big"))[-20:].hex()
 
+try:
+    import requests as _requests
+except ImportError:  # pragma: no cover
+    _requests=None
+
 class RPC:
     def __init__(self,url): self.url=url; self._id=0
+    def _post(self,body):
+        headers={"Content-Type":"application/json","User-Agent":"memecoin-desk/1.0"}
+        if _requests is not None:  # urllib truncates chunked bodies via egress proxy
+            r=_requests.post(self.url,data=body,headers=headers,timeout=30)
+            if r.status_code>=400:
+                raise urllib.error.HTTPError(self.url,r.status_code,r.reason,hdrs=None,fp=None)
+            return json.loads(r.content)
+        req=urllib.request.Request(self.url,data=body,headers={**headers,
+            "Accept-Encoding":"identity","Connection":"close"})
+        with urllib.request.urlopen(req,timeout=30) as r: return json.loads(r.read())
     def call(self,method,params):
-        self._id+=1
-        body=json.dumps({"jsonrpc":"2.0","id":self._id,"method":method,"params":params}).encode()
-        req=urllib.request.Request(self.url,data=body,headers={"Content-Type":"application/json","User-Agent":"memecoin-desk/1.0"})
-        with urllib.request.urlopen(req,timeout=30) as r: d=json.load(r)
+        # Retry transient network/truncation errors (IncompleteRead via proxy)
+        # for read-only calls only. eth_sendRawTransaction is NEVER retried:
+        # a lost response could mean the tx already landed (duplicate-send risk).
+        retries=0 if method=="eth_sendRawTransaction" else 3
+        retryable=(http.client.IncompleteRead,http.client.HTTPException,urllib.error.URLError,
+                   TimeoutError,ConnectionError,json.JSONDecodeError)
+        if _requests is not None:
+            retryable=retryable+(_requests.exceptions.RequestException,)
+        last=None
+        for attempt in range(retries+1):
+            self._id+=1
+            body=json.dumps({"jsonrpc":"2.0","id":self._id,"method":method,"params":params}).encode()
+            try:
+                d=self._post(body); break
+            except urllib.error.HTTPError as e:
+                last=e
+                if e.code!=429 and e.code<500: raise
+            except retryable as e:
+                last=e
+            if attempt<retries: time.sleep(min(2**attempt,8))
+        else:
+            raise last
         if "error" in d: raise RuntimeError(f"{method}: {d['error']}")
         return d["result"]
     def eth_call(self,to,data,value=0,frm=None):

@@ -22,7 +22,8 @@ while true; do
   start=$(date +%s)
   echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') cycle start" >> "$LOG"
   timeout 280 .venv/bin/python ink_trader/trader.py run --exit-option B >> "$LOG" 2>&1
-  echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') cycle done exit=$? elapsed=$(( $(date +%s) - start ))s" >> "$LOG"
+  rc=$?  # capture before $(date) clobbers $? (was logging exit=0 on tracebacks)
+  echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') cycle done exit=$rc elapsed=$(( $(date +%s) - start ))s" >> "$LOG"
   elapsed=$(( $(date +%s) - start ))
   if [ "$elapsed" -lt 300 ]; then sleep $((300 - elapsed)); fi
 done

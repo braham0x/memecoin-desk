@@ -11,7 +11,7 @@ Live: real swaps via HookitRouterV3 0x163e77A0Ac77dC88c918527038feac6E8AEB80E8 (
 Key: env INK_PRIVATE_KEY or file ~/.config/memecoin-desk/ink-key.txt (0600, outside repo). Never logged.
 Buy/sell simulation (router quoteExactIn both ways) required before every buy, paper and live.
 """
-import argparse, fcntl, json, os, re, sys, time, urllib.request
+import argparse, fcntl, http.client, json, os, re, sys, time, urllib.error, urllib.request
 from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ink_trader.eth import RPC, encode_call, selector, privkey_to_address, sign_eip1559
@@ -81,9 +81,47 @@ def decide_exit(pos,mult):
     return None
 rpc=RPC(RPC_URL)
 def now(): return datetime.now(timezone.utc).isoformat()
-def get(url):
-    req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"memecoin-desk/1.0"})
-    with urllib.request.urlopen(req,timeout=30) as r: return json.load(r)
+try:
+    import requests as _requests
+except ImportError:  # pragma: no cover
+    _requests=None
+def _fetch_json(url,timeout):
+    """One GET attempt. Prefer requests/urllib3: urllib through the egress proxy
+    consistently truncates Hookit's ~456KB chunked pages (IncompleteRead at
+    60-220KB, verified 2026-12-31) while requests/curl fetch them whole.
+    Raises urllib.error.HTTPError for HTTP status so get() can classify."""
+    headers={"Accept":"application/json","User-Agent":"memecoin-desk/1.0"}
+    if _requests is not None:
+        r=_requests.get(url,headers=headers,timeout=timeout)
+        if r.status_code>=400:
+            raise urllib.error.HTTPError(url,r.status_code,r.reason,hdrs=None,fp=None)
+        return json.loads(r.content)
+    req=urllib.request.Request(url,headers={**headers,"Accept-Encoding":"identity","Connection":"close"})
+    with urllib.request.urlopen(req,timeout=timeout) as r:
+        return json.loads(r.read())
+def get(url,retries=4,timeout=30):
+    """GET JSON with retry/backoff on transient network/truncation errors
+    (IncompleteRead, URLError, requests ConnectionError/ChunkedEncodingError,
+    truncated JSON) and 429/5xx; fail fast on other 4xx. A truncated Hookit
+    page used to kill the whole 5-min paper cycle with no position check."""
+    retryable=(http.client.IncompleteRead,http.client.HTTPException,urllib.error.URLError,
+               TimeoutError,ConnectionError,json.JSONDecodeError)
+    if _requests is not None:
+        retryable=retryable+(_requests.exceptions.RequestException,)
+    last=None
+    for attempt in range(retries+1):
+        try:
+            return _fetch_json(url,timeout)
+        except urllib.error.HTTPError as e:
+            last=e
+            if e.code!=429 and e.code<500: raise
+        except retryable as e:
+            last=e
+        if attempt<retries:
+            delay=min(2**attempt,8)
+            print(f"get retry {attempt+1}/{retries} in {delay}s: {type(last).__name__}: {last} [{url}]",flush=True)
+            time.sleep(delay)
+    raise last
 
 # ---------- market data ----------
 def hookit_coins(pages=10):
