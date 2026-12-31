@@ -384,7 +384,7 @@ class SurrogateAuthTests(unittest.TestCase):
         self.assertEqual(app.bot.token, "hsurr:test123")
         handlers = app.handlers.get(0, [])
         # 6 commands + callback-query handler + text handler
-        self.assertEqual(len(handlers), 8)
+        self.assertEqual(len(handlers), 9)
         from telegram.ext import CallbackQueryHandler
         self.assertTrue(any(isinstance(h, CallbackQueryHandler)
                             for h in handlers))
@@ -926,7 +926,67 @@ class WalletKeyFlowTests(unittest.IsolatedAsyncioTestCase):
         data = [b.callback_data for row in
                 update.callback_query.edit_message_text.call_args[1]
                 ["reply_markup"].inline_keyboard for b in row]
-        self.assertEqual(data, ["menu:key", "menu:menu"])
+        self.assertEqual(data, ["menu:key", "menu:inkkey", "menu:menu"])
+
+
+class InkKeyFlowTests(unittest.IsolatedAsyncioTestCase):
+    """Ink key: warning first, confirm sends code block + auto-delete,
+    other chats ignored, read fails closed on mismatch."""
+
+    def setUp(self):
+        self._env = patch.dict(os.environ, {"TELEGRAM_ALLOWED_CHAT_ID": str(ALLOWED_CHAT)})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+    def test_read_ink_key_refuses_mismatch(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = Path(tmp) / "ink-key.txt"
+        path.write_text("0x" + "11" * 32, encoding="utf-8")
+        with self.assertRaises(ValueError):
+            desk.read_ink_key_hex(key_file=path)
+
+    def test_read_ink_key_refuses_bad_format(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = Path(tmp) / "ink-key.txt"
+        path.write_text("not-a-key", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            desk.read_ink_key_hex(key_file=path)
+
+    async def test_inkkey_button_shows_warning_not_key(self):
+        update = make_callback_update(ALLOWED_CHAT, "menu:inkkey")
+        with patch.object(desk, "read_ink_key_hex") as read:
+            await bot.on_menu_callback(update, make_context())
+        read.assert_not_called()
+        text = update.callback_query.edit_message_text.call_args[0][0]
+        self.assertIn("Anyone with this key controls the funds", text)
+
+    async def test_inkkey_confirm_sends_and_deletes(self):
+        fake_key = "0x" + "ab" * 32
+        update = make_callback_update(ALLOWED_CHAT, "menu:inkkey_confirm")
+        ctx = make_context()
+        ctx.bot.send_message = AsyncMock(
+            return_value=SimpleNamespace(message_id=777))
+        ctx.bot.delete_message = AsyncMock()
+        with patch.object(desk, "read_ink_key_hex", return_value=fake_key), \
+             patch.object(bot, "KEY_AUTO_DELETE_SECS", 0):
+            await bot.on_menu_callback(update, ctx)
+            import asyncio
+            await asyncio.sleep(0.05)
+        sent_text = ctx.bot.send_message.call_args[1]["text"]
+        self.assertIn(f"```\n{fake_key}\n```", sent_text)
+        ctx.bot.delete_message.assert_awaited_once_with(
+            chat_id=ALLOWED_CHAT, message_id=777)
+
+    async def test_inkkey_other_chat_ignored(self):
+        for data in ("menu:inkkey", "menu:inkkey_confirm"):
+            update = make_callback_update(OTHER_CHAT, data)
+            ctx = make_context()
+            with patch.object(desk, "read_ink_key_hex") as read:
+                await bot.on_menu_callback(update, ctx)
+            read.assert_not_called()
+            ctx.bot.send_message.assert_not_called()
 
 
 if __name__ == "__main__":

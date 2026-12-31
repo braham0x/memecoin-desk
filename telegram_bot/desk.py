@@ -35,6 +35,8 @@ CONFIG_PATH = DESK_DIR / "config.yaml"
 # secret). It is also what RealTrader derives from the key file; the bot
 # never reads the key file itself.
 HOT_WALLET_ADDRESS = "7FK2fLQDhm9yMEDxAhLB7f1SnxQD8FHvWfYjceWA5XJN"
+# Ink hot wallet (PUBLIC address only). Key file stays outside repo.
+INK_WALLET_ADDRESS = "0xEAEb6EF4702A74bB70109337F5BCe7609784dEA8"
 LAMPORTS_PER_SOL = 1_000_000_000
 
 # A Solana mint address: 32-44 base58 characters (no 0, O, I or l).
@@ -329,6 +331,25 @@ def read_wallet_key_base58(config: dict | None = None,
     if pubkey != HOT_WALLET_ADDRESS:
         raise ValueError("key file does not match the hot wallet address")
     return base58_encode(secret)
+
+
+def read_ink_key_hex(key_file: Path | None = None) -> str:
+    """Ink hot wallet private key (0x + 64 hex), read AT REVEAL TIME ONLY.
+
+    Fail closed: raises ValueError unless the file holds a valid
+    secp256k1 key whose derived address matches INK_WALLET_ADDRESS.
+    Caller must never log or store the return value."""
+    path = key_file or Path("~/.config/memecoin-desk/ink-key.txt").expanduser()
+    raw = path.read_text(encoding="utf-8").strip()
+    body = raw[2:] if raw.lower().startswith("0x") else raw
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", body):
+        raise ValueError("ink key file does not hold a 32-byte hex key")
+    if str(DESK_DIR) not in sys.path:
+        sys.path.insert(0, str(DESK_DIR))
+    from ink_trader.eth import privkey_to_address
+    if privkey_to_address(body).lower() != INK_WALLET_ADDRESS.lower():
+        raise ValueError("ink key file does not match the Ink wallet address")
+    return "0x" + body.lower()
 
 
 def _connect_ro(db_path: Path | None = None) -> sqlite3.Connection:

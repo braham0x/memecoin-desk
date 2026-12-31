@@ -107,7 +107,13 @@ BACK_MARKUP = InlineKeyboardMarkup(
     [[InlineKeyboardButton("🏠 Main menu", callback_data="menu:menu")]])
 WALLET_MARKUP = InlineKeyboardMarkup([
     [InlineKeyboardButton("🔑 My wallet key", callback_data="menu:key")],
+    [InlineKeyboardButton("🔑 Ink wallet key", callback_data="menu:inkkey")],
     [InlineKeyboardButton("🏠 Main menu", callback_data="menu:menu")],
+])
+INK_KEY_CONFIRM_MARKUP = InlineKeyboardMarkup([
+    [InlineKeyboardButton("Yes, show my Ink key",
+                          callback_data="menu:inkkey_confirm")],
+    [InlineKeyboardButton("Cancel", callback_data="menu:wallet")],
 ])
 KEY_CONFIRM_MARKUP = InlineKeyboardMarkup([
     [InlineKeyboardButton("Yes, show my key",
@@ -158,7 +164,9 @@ HELP_TEXT = (
     "/run — trigger a full run now (max 1 per 30 min)\n"
     "/watchlist — smart wallets + Analyst picks\n"
     "/decisions — last 10 agent decisions\n"
-    "/help — this guide\n\n"
+    "/help — this guide\n"
+    "/inkkey — backup your Ink wallet key (confirm first, "
+    "auto-deletes in 60 seconds)\n\n"
     "Check a token: tap 🔍 Check a token, then paste a Solana mint "
     "address. I run the desk's Rug Checker on it live and reply with "
     "the verdict — nothing is bought or sold.\n\n"
@@ -320,6 +328,23 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(HELP_TEXT)
 
 
+async def cmd_inkkey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_allowed(update):
+        _log_unregistered(update, "inkkey")
+        return
+    _log_command(update, "inkkey")
+    await update.message.reply_text(
+        "🔑 Your Ink wallet private key\n\n"
+        "⚠️ Anyone with this key controls the funds in the Ink "
+        "wallet. Never share it, never paste it into a website, "
+        "and delete the message after copying.\n\n"
+        "It will appear in a code block — tap it to copy. The "
+        f"message deletes itself after {KEY_AUTO_DELETE_SECS} "
+        "seconds.\n\n"
+        "Show it now?",
+        reply_markup=INK_KEY_CONFIRM_MARKUP)
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_allowed(update):
         _log_unregistered(update, "status")
@@ -410,6 +435,8 @@ async def on_menu_callback(update: Update,
         _log_unregistered(update, "menu")
         return
     data = query.data or ""
+    logger.info("menu callback %s from chat %s", data,
+                update.effective_chat.id if update.effective_chat else "?")
     await query.answer()
     user_data = getattr(context, "user_data", None)
     if user_data is None:
@@ -508,6 +535,49 @@ async def on_menu_callback(update: Update,
         await query.edit_message_text(
             "🔑 Key sent below. Copy it now — it deletes itself in "
             f"{KEY_AUTO_DELETE_SECS} seconds.",
+            reply_markup=WALLET_MARKUP)
+        asyncio.create_task(
+            _auto_delete(context, chat_id, sent.message_id))
+        return
+
+    if data == "menu:inkkey":
+        await query.edit_message_text(
+            "🔑 Your Ink wallet private key\n\n"
+            "⚠️ Anyone with this key controls the funds in the Ink "
+            "wallet. Never share it, never paste it into a website, "
+            "and delete the message after copying.\n\n"
+            "It will appear in a code block — tap it to copy. The "
+            f"message deletes itself after {KEY_AUTO_DELETE_SECS} "
+            "seconds.\n\n"
+            "Show it now?",
+            reply_markup=INK_KEY_CONFIRM_MARKUP)
+        return
+
+    if data == "menu:inkkey_confirm":
+        try:
+            key = desk.read_ink_key_hex()
+        except Exception as exc:
+            logger.warning("ink key reveal failed: %s", type(exc).__name__)
+            await query.edit_message_text(
+                "Couldn't read the Ink wallet key right now. Nothing "
+                "was shown. Try again later, or ask in the main chat.",
+                reply_markup=WALLET_MARKUP)
+            return
+        chat_id = update.effective_chat.id
+        sent = await context.bot.send_message(
+            chat_id=chat_id,
+            text=("🔑 Your Ink private key — tap the block to copy:\n"
+                  f"```\n{key}\n```\n"
+                  "⚠️ Anyone with this key controls the Ink funds. "
+                  "Never share it. Store it offline. This message "
+                  f"deletes itself in {KEY_AUTO_DELETE_SECS} seconds "
+                  "— delete it yourself sooner once copied."),
+            parse_mode="Markdown")
+        del key
+        logger.info("ink key revealed to whitelisted chat %s", chat_id)
+        await query.edit_message_text(
+            "🔑 Ink key sent below. Copy it now — it deletes itself "
+            f"in {KEY_AUTO_DELETE_SECS} seconds.",
             reply_markup=WALLET_MARKUP)
         asyncio.create_task(
             _auto_delete(context, chat_id, sent.message_id))
@@ -648,6 +718,7 @@ def _build_app(surrogate: str) -> Application:
     app.add_handler(CommandHandler("watchlist", cmd_watchlist))
     app.add_handler(CommandHandler("decisions", cmd_decisions))
     app.add_handler(CommandHandler("run", cmd_run))
+    app.add_handler(CommandHandler("inkkey", cmd_inkkey))
     app.add_handler(CallbackQueryHandler(on_menu_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     # Polling drops are retried by PTB's loop already; this handler
@@ -701,7 +772,11 @@ def main() -> int:
             logger.info("Bot starting (polling).")
             # Drop stale updates: a /run queued while the bot was down
             # must not fire on restart.
-            app.run_polling(drop_pending_updates=True)
+            # Explicit allowed_updates: Telegram remembers the last
+            # getUpdates filter server-side, so a prior message-only
+            # poll would silently drop callback_query (button taps).
+            app.run_polling(drop_pending_updates=True,
+                            allowed_updates=Update.ALL_TYPES)
             return 0
         except InvalidToken:
             logger.warning(
