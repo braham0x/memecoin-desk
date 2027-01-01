@@ -506,35 +506,6 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     asyncio.create_task(_do_run(update.effective_chat.id, context))
 
 
-async def cmd_nft(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """NFT Auto-Minter via Telegram: /nft scan|status (dry-run only)."""
-    if not is_allowed(update):
-        _log_unregistered(update, "nft")
-        return
-    _log_command(update, "nft")
-    arg = (context.args[0].lower() if context.args else "status")
-    await update.message.reply_text("⏳ NFT Auto-Minter working…")
-    import subprocess
-    base = [sys.executable, "-m", "nft_auto_minter.cli"]
-    cwd = str(Path.home() / "workspace/nft-auto-minter")
-    if arg == "scan":
-        cmd = base + ["scan", "--chains", "xlayer,ink"]
-    elif arg == "wallets":
-        cmd = base + ["wallets", "1"]
-    else:
-        await update.message.reply_text(
-            "⛏️ NFT Auto-Minter\n/nft scan — find mints now (dry-run)\n"
-            "/nft wallets — your mint wallets\n"
-            "Dashboard/domain later; keys stay on server, never in Telegram.")
-        return
-    try:
-        r = await asyncio.to_thread(subprocess.run, cmd, cwd=cwd,
-                                    capture_output=True, text=True, timeout=120)
-        out = (r.stdout or r.stderr or "No output").strip()[-3500:]
-    except Exception as e:
-        out = f"Failed: {e}"
-    await update.message.reply_text(out)
-
 
 async def _auto_delete(context: ContextTypes.DEFAULT_TYPE,
                        chat_id: int, message_id: int) -> None:
@@ -887,7 +858,6 @@ def _build_app(surrogate: str) -> Application:
     app.add_handler(CommandHandler("decisions", cmd_decisions))
     app.add_handler(CommandHandler("run", cmd_run))
     app.add_handler(CommandHandler("inkkey", cmd_inkkey))
-    app.add_handler(CommandHandler("nft", cmd_nft))
     app.add_handler(CallbackQueryHandler(on_menu_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     # Polling drops are retried by PTB's loop already; this handler
