@@ -3,11 +3,15 @@
 Full live-ready memecoin trader + paper mode. **Paper is default. Live only when wallet funded + Braham says go.**
 
 ## Rules
-- Hookit low-cap coins only: mcap $5k–$40k, ETH-quoted, vol24 ≥ $3k, trades24 ≥ 30, age 1h–14d
+- Hookit low-cap coins only: mcap $5k–$30k (prefer ≤$15k), ETH-quoted, vol24 ≥ $1k, trades24 ≥ 15,
+  age 1h–72h, buy%24 ≥45, no chasing (+150%/24h or +80%/1h = reject)
 - Rug veto fail-closed: factory+hook allowlist (LP locked by design), holders ≥30, top holder ≤10%,
   bytecode danger-function scan (mint/pause/setTax/blacklist), fixed ~1B supply,
-  buy+sell simulation via HookitRouterV3 quote (roundtrip loss >25% = reject; catches tax/honeypot)
-- $1/trade, max 3 open. Two exit options; **Braham picked Option B on 2026-12-31 — B is now default**
+  buy+sell simulation via HookitRouterV3 quote (roundtrip loss >15% = reject; catches tax/honeypot)
+- $1/trade, max 5 open. **Stagnation rotation (Braham 2027-01-01): not moving = dispose, buy again.**
+  Age >6h + peak <1.2x + current <1.0x (or dead volume/momentum) sells and refills the slot same
+  cycle; early-dead (age >2h, peak <1.1x, current <0.85x) rotates faster. Ladder/winner positions
+  never rotated. Disposed tokens on 24h rebuy cooldown. Every buy logs a thesis line. Two exit options; **Braham picked Option B on 2026-12-31 — B is now default**
   for open paper positions, future paper runs, the 5-min loop, and live when funded:
   - **Option A / classic (original, selectable):** sell half at 3x, cut -50%, trailing -35% from peak after 1.5x
   - **Option B / moon ladder (DEFAULT):** sell 25% at 3x, sell 25% at 10x, remaining 50% rides

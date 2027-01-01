@@ -7,6 +7,7 @@ set -u
 DIR="$HOME/workspace/memecoin-desk"
 LOG="$DIR/ink_trader/paper_loop.log"
 PIDFILE="$DIR/ink_trader/paper_loop.pid"
+HEARTBEAT="$DIR/ink_trader/paper_loop.heartbeat"
 export HTTPS_PROXY=http://hatch-egress-proxy:3128 https_proxy=http://hatch-egress-proxy:3128
 export HTTP_PROXY=http://hatch-egress-proxy:3128 http_proxy=http://hatch-egress-proxy:3128
 export ALL_PROXY=http://hatch-egress-proxy:3128 all_proxy=http://hatch-egress-proxy:3128
@@ -20,6 +21,7 @@ echo $$ > "$PIDFILE"
 echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') paper_loop started pid=$$ interval=300s mode=paper" >> "$LOG"
 while true; do
   start=$(date +%s)
+  date +%s > "$HEARTBEAT"
   echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') cycle start" >> "$LOG"
   timeout 280 .venv/bin/python ink_trader/trader.py run --exit-option B >> "$LOG" 2>&1
   rc=$?  # capture before $(date) clobbers $? (was logging exit=0 on tracebacks)

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Ink chain (57073) memecoin trader — PAPER mode default, LIVE only with funded wallet + explicit --live.
 
-Rules (Braham): low-cap $5k-$40k Hookit coins, rug veto fail-closed, $1/trade, max 3 open,
+Rules (Braham): low-cap $5k-$30k Hookit coins, rug veto fail-closed, $1/trade, max 5 open,
+STAGNATION ROTATION (Braham 2027-01-01): token not moving = dispose, buy again. Age >6h with
+peak <1.2x and current <1.0x (or dead volume/momentum) sells and frees the slot same cycle;
+early-dead (age >2h, peak <1.1x, current <0.85x) rotates faster. Winners/ladder positions never rotated.
 Exit Option A / classic (original): sell half at 3x, cut -50%, trailing -35% from peak after 1.5x.
 Exit Option B / moon ladder (DEFAULT — Braham picked B 2026-12-31): sell 25% at 3x, 25% at 10x, remaining 50% rides
 trailing -35% from peak, cut -50%. Selectable per run (--exit-option) and stored per position;
@@ -26,8 +29,11 @@ HOOKS={"0xcc3481b6dbae518fb710447f8b0c6e67302f3fff","0x86e981ace694567eddf6ea362
  "0xe6486ee5c2004d070443b29b5cf4672133523fff","0x3a1a3782808868ff2228b7a0248be416e19fbfff",
  "0x8c7bcd647cc0a0f c98bee8574d602be5bc9b7fff".replace(" ","")}
 STATE=os.path.join(os.path.dirname(os.path.abspath(__file__)),"state.json")
-CFG=dict(trade_usd=1.0,max_open=3,mcap_min=5000,mcap_max=40000,vol24_min=3000,trades24_min=30,
-         age_h_min=1.0,age_h_max=24*14,top_holder_max_pct=10.0,roundtrip_loss_max_pct=25.0,
+CFG=dict(trade_usd=1.0,max_open=5,mcap_min=5000,mcap_max=30000,vol24_min=1000,trades24_min=15,
+         age_h_min=1.0,age_h_max=72,top_holder_max_pct=10.0,roundtrip_loss_max_pct=15.0,
+         stag_age_h=6.0,stag_peak_max=1.2,stag_mult_max=1.0,
+         early_dead_age_h=2.0,early_dead_peak_max=1.1,early_dead_mult_max=0.85,
+         rebuy_cooldown_h=24,
          half_at=3.0,cut_at=0.5,trail_arm=1.5,trail_drop=0.35,slippage_bps=500,gas_reserve_usd=0.50,
          exit_option=os.environ.get("INK_EXIT_OPTION","B"))  # B=moon ladder default (Braham 2026-12-31), A=classic selectable
 EXIT_OPTIONS={
@@ -79,6 +85,47 @@ def decide_exit(pos,mult):
     if stage>=len(ladder) and mult<=pos.get("peak_mult",mult)*(1-opt["trail_drop"]):
         return dict(action="TRAIL_EXIT",tokens=tokens,frac=1.0,new_stage=stage)
     return None
+def position_age_h(pos,now_ts=None):
+    try:
+        entry=datetime.fromisoformat(pos["entry_ts"]).timestamp()
+    except Exception:
+        return None
+    return ((now_ts or time.time())-entry)/3600
+def decide_stagnation(pos,mult,now_ts=None,coin=None):
+    """Braham 2027-01-01: not moving = dispose, buy again. Returns reason str or None.
+    Never rotates a position that took a ladder stage or peaked >=1.2x (it moved)."""
+    if int(pos.get("ladder_stage",0))>0 or pos.get("half_sold"): return None
+    peak=pos.get("peak_mult",mult); age=position_age_h(pos,now_ts)
+    if age is None: return None
+    if age>CFG["early_dead_age_h"] and peak<CFG["early_dead_peak_max"] and mult<CFG["early_dead_mult_max"]:
+        return f"early-dead: age {age:.1f}h peak {peak:.2f}x now {mult:.2f}x"
+    if age>CFG["stag_age_h"] and peak<CFG["stag_peak_max"] and mult<CFG["stag_mult_max"]:
+        return f"stagnant: age {age:.1f}h peak {peak:.2f}x now {mult:.2f}x"
+    if age>CFG["stag_age_h"] and peak<CFG["stag_peak_max"] and coin:
+        if coin.get("volume24h",0)<CFG["vol24_min"] or coin.get("trades24h",0)<CFG["trades24_min"]:
+            return (f"dead flow: age {age:.1f}h peak {peak:.2f}x now {mult:.2f}x "
+                    f"vol24 ${coin.get('volume24h',0):,.0f} trades24 {coin.get('trades24h',0)}")
+        if coin.get("change24h",0)<-30:
+            return f"bleeding: age {age:.1f}h peak {peak:.2f}x now {mult:.2f}x 24h {coin['change24h']:.0f}%"
+    return None
+def thesis(cand):
+    """One-line why-this-can-run, from verified scan fields only."""
+    bits=[f"age {cand.get('age_h','?')}h",f"mcap ${cand['mcap']:,}",f"vol24 ${cand['vol24']:,}",
+          f"24h {cand['change24h']:+.1f}%"]
+    if cand.get("change1h") is not None: bits.append(f"1h {cand['change1h']:+.1f}%")
+    if cand.get("holders_indexed"): bits.append(f"{cand['holders_indexed']} holders")
+    if cand.get("buy_pct24") is not None: bits.append(f"buy% {cand['buy_pct24']:.0f}")
+    bits.append(f"top holder {cand.get('top_holder_pct','?')}%")
+    bits.append(f"lore {cand.get('lore_score',0)}{cand.get('lore_tags',[])}")
+    bits.append(f"rt_loss {(cand.get('sim') or {}).get('roundtrip_loss_pct','?')}%")
+    bits.append(f"rank {cand['rank']}")
+    why=[]
+    if (cand.get("age_h") or 99)<=24: why.append("early, move not done yet")
+    if cand["mcap"]<=15000: why.append("low mcap, 3-10x needs little inflow")
+    if cand["vol24"]>=cand["mcap"]*0.5: why.append("volume large vs mcap, real flow")
+    if (cand.get("buy_pct24") or 0)>55: why.append("buyers winning")
+    if (cand.get("holders_indexed") or 0)>=100: why.append("holder base real")
+    return "; ".join(bits)+(" | why: "+", ".join(why) if why else "")
 rpc=RPC(RPC_URL)
 def now(): return datetime.now(timezone.utc).isoformat()
 try:
@@ -173,19 +220,21 @@ def rug_check(coin,eth_usd):
     age_h=(time.time()-coin.get("launchedAt",0))/3600; info["age_h"]=round(age_h,1)
     if age_h<CFG["age_h_min"]: reasons.append(f"age {age_h:.1f}h < {CFG['age_h_min']}h (sniper window)")
     if age_h>CFG["age_h_max"]: reasons.append(f"age {age_h/24:.0f}d stale")
-    if not (CFG["mcap_min"]<=coin.get("marketCap",0)<=CFG["mcap_max"]): reasons.append(f"mcap ${coin.get('marketCap',0):,.0f} outside $5k-$40k")
+    if not (CFG["mcap_min"]<=coin.get("marketCap",0)<=CFG["mcap_max"]): reasons.append(f"mcap ${coin.get('marketCap',0):,.0f} outside $5k-$30k")
     if coin.get("volume24h",0)<CFG["vol24_min"]: reasons.append(f"vol24 ${coin.get('volume24h',0):,.0f} dead")
     if coin.get("trades24h",0)<CFG["trades24_min"]: reasons.append(f"trades24 {coin.get('trades24h',0)} dead")
-    if coin.get("change24h",0)>300: reasons.append(f"already +{coin['change24h']:.0f}%/24h (buying top)")
+    if coin.get("change24h",0)>150: reasons.append(f"already +{coin['change24h']:.0f}%/24h (buying top)")
     if coin.get("change24h",0)<-50: reasons.append(f"dumping {coin['change24h']:.0f}%/24h")
     idx=indexer(coin["contractAddress"]); info["holders_indexed"]=idx.get("holdersIndexed")
     info["lore_score"],info["lore_tags"]=lore_score(coin,idx)
     info["description"]=(coin.get("description") or "")[:200]
     if (idx.get("holdersIndexed") or 0)<30: reasons.append(f"holders {(idx.get('holdersIndexed') or 0)} <30")
     if idx:
-        if idx.get("change1h",0)>150: reasons.append(f"parabolic +{idx['change1h']:.0f}%/1h")
-        if idx.get("change1h",0)<-35: reasons.append(f"dumping {idx['change1h']:.0f}%/1h")
+        if idx.get("change1h",0)>80: reasons.append(f"parabolic +{idx['change1h']:.0f}%/1h")
+        if idx.get("change1h",0)<-15: reasons.append(f"dumping {idx['change1h']:.0f}%/1h")
         info["change1h"]=idx.get("change1h"); info["buy_pct24"]=idx.get("buyPct24h")
+        if idx.get("buyPct24h") is not None and idx["buyPct24h"]<45:
+            reasons.append(f"sellers winning buy% {idx['buyPct24h']:.0f} <45")
     hs=holders(coin["contractAddress"])
     if hs:
         top=max(h.get("pct",0) for h in hs); info["top_holder_pct"]=top
@@ -232,7 +281,7 @@ def early_score(age_h):
     return 0
 def rank(coin,info):
     s=0; s+=min(coin.get("volume24h",0)/1000,20); s+=min(coin.get("trades24h",0)/20,15)
-    s+=15 if 5000<=coin.get("marketCap",0)<=30000 else 6
+    s+=18 if coin.get("marketCap",0)<=15000 else (12 if coin.get("marketCap",0)<=30000 else 0)
     bp=info.get("buy_pct24") or 50; s+=10 if bp>55 else (4 if bp>45 else 0)
     s+=early_score(info.get("age_h")); s+=info.get("lore_score",0)
     holders=info.get("holders_indexed") or 0
@@ -242,15 +291,17 @@ def rank(coin,info):
     s-=min((info.get("sim") or {}).get("roundtrip_loss_pct",25),25)/2
     return round(s,1)
 
-def scan(check=25):
+def scan(check=30):
     coins,eth_usd=hookit_coins()
     eth=[c for c in coins if c.get("quoteAsset")=="ETH"]
     low=[c for c in eth if CFG["mcap_min"]<=c.get("marketCap",0)<=CFG["mcap_max"]
          and c.get("volume24h",0)>=CFG["vol24_min"] and c.get("trades24h",0)>=CFG["trades24_min"]]
     def pre(c):
         age_h=(time.time()-c.get("launchedAt",0))/3600
-        return -(min(c.get("volume24h",0),100000)/1000+early_score(age_h)*4
-                 +min(c.get("trades24h",0),500)/10+(10 if 5000<=c.get("marketCap",0)<=30000 else 0))
+        mom=max(min(c.get("change24h",0),100),-50)/5
+        return -(min(c.get("volume24h",0),50000)/1000+early_score(age_h)*6
+                 +min(c.get("trades24h",0),500)/10+mom
+                 +(15 if c.get("marketCap",0)<=15000 else 8))
     low=sorted(low,key=pre)[:check]
     results=[]
     for c in low:
@@ -349,7 +400,7 @@ def acquire_lock():
     try: fcntl.flock(_LOCK_FH,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError: return False
     return True
-def run(mode="paper",check=25,exit_option=None,apply_exit_option_to_open=False):
+def run(mode="paper",check=30,exit_option=None,apply_exit_option_to_open=False):
     if not acquire_lock():
         print("another ink_trader run in progress (lock held) — skipping, no overlap"); return None
     s=load_state(); s["mode"]=mode
@@ -373,6 +424,13 @@ def run(mode="paper",check=25,exit_option=None,apply_exit_option_to_open=False):
         print(f"POS {pos['symbol']} [{pos['exit_option']}/{EXIT_OPTIONS[pos['exit_option']]['name']}] "
               f"value=${val:.2f} {mult:.2f}x peak={pos['peak_mult']:.2f}x stage={pos.get('ladder_stage',0)}")
         decision=decide_exit(pos,mult)
+        stag_reason=None
+        if not decision:
+            stag_reason=decide_stagnation(pos,mult,coin=coin)
+            if stag_reason:
+                decision=dict(action="STAGNATION_SELL",tokens=int(pos["tokens"]),frac=1.0,
+                              new_stage=int(pos.get("ladder_stage",0)))
+                print(f"ROTATE OUT {pos['symbol']}: {stag_reason} — slot freed for fresh early candidate")
         if not decision: continue
         action,frac,tokens=decision["action"],decision["frac"],decision["tokens"]
         if mode=="live":
@@ -385,18 +443,28 @@ def run(mode="paper",check=25,exit_option=None,apply_exit_option_to_open=False):
         if mode=="paper": s["paper_balance_usd"]+=proceeds; s["paper_realised_usd"]+=pnl
         s["history"].append(dict(ts=now(),mode=mode,action=action,symbol=pos["symbol"],address=pos["address"],
                                  exit_option=pos["exit_option"],ladder_stage=decision["new_stage"],
-                                 frac=round(frac,4),proceeds_usd=round(proceeds,4),pnl_usd=round(pnl,4),mult=round(mult,3),tx=tx))
+                                 frac=round(frac,4),proceeds_usd=round(proceeds,4),pnl_usd=round(pnl,4),mult=round(mult,3),
+                                 peak_mult=round(pos.get("peak_mult",mult),3),age_h=round(position_age_h(pos) or 0,1),
+                                 reason=stag_reason,tx=tx))
         print(f"{action} {pos['symbol']} proceeds=${proceeds:.2f} pnl=${pnl:+.2f} tx={tx}")
         pos["tokens"]-=tokens; pos["cost_usd"]-=cost_part
         if frac>=1.0 or pos["tokens"]<=0: s["positions"].remove(pos)
         else:
             pos["ladder_stage"]=decision["new_stage"]
             if action=="TAKE_HALF": pos["half_sold"]=True
-    # entries
+    # entries (same cycle as rotation disposals — freed slots refill immediately)
     open_addrs={p["address"].lower() for p in s["positions"]}
+    cooldown=set()
+    for h in s.get("history",[]):
+        if h.get("action") in ("STAGNATION_SELL","CUT"):
+            try: age_h=(time.time()-datetime.fromisoformat(h["ts"]).timestamp())/3600
+            except Exception: continue
+            if age_h<CFG["rebuy_cooldown_h"]: cooldown.add(h["address"].lower())
     for cand in clean:
         if len(s["positions"])>=CFG["max_open"]: break
         if cand["address"].lower() in open_addrs: continue
+        if cand["address"].lower() in cooldown:
+            print(f"skip {cand['symbol']}: disposed <{CFG['rebuy_cooldown_h']}h ago (cooldown)"); continue
         coin,_=coin_by_address(cand["address"])
         if mode=="live":
             priv=load_key()
@@ -410,12 +478,14 @@ def run(mode="paper",check=25,exit_option=None,apply_exit_option_to_open=False):
                  tokens=int(tokens),cost_usd=CFG["trade_usd"],entry_mcap=cand["mcap"],entry_ts=now(),
                  peak_mult=1.0,half_sold=False,mode=mode,exit_option=run_option,ladder_stage=0,
                  orig_tokens=int(tokens),orig_cost_usd=CFG["trade_usd"],
-                 entry_age_h=cand.get("age_h"),lore_score=cand.get("lore_score"),lore_tags=cand.get("lore_tags"))
+                 entry_age_h=cand.get("age_h"),lore_score=cand.get("lore_score"),lore_tags=cand.get("lore_tags"),
+                 thesis=thesis(cand))
         s["positions"].append(pos)
         s["history"].append(dict(ts=now(),mode=mode,action="BUY",symbol=cand["symbol"],address=cand["address"],
                                  cost_usd=CFG["trade_usd"],tokens=int(tokens),entry_mcap=cand["mcap"],
-                                 exit_option=run_option,tx=tx))
+                                 exit_option=run_option,thesis=thesis(cand),tx=tx))
         print(f"BUY({mode}) {cand['symbol']} $1 mcap=${cand['mcap']:,} exit={run_option} tokens={tokens:,} tx={tx}")
+        print(f"  THESIS {cand['symbol']}: {thesis(cand)}")
     save_state(s)
     print(f"\n[{mode}] open={len(s['positions'])}/{CFG['max_open']} paper_balance=${s['paper_balance_usd']:.2f} "
           f"paper_realised=${s['paper_realised_usd']:+.2f}")
@@ -429,7 +499,7 @@ def run(mode="paper",check=25,exit_option=None,apply_exit_option_to_open=False):
 if __name__=="__main__":
     ap=argparse.ArgumentParser(); ap.add_argument("cmd",choices=["scan","run","status"])
     ap.add_argument("--live",action="store_true",help="REAL money. Only when wallet funded + Braham says go.")
-    ap.add_argument("--check",type=int,default=25)
+    ap.add_argument("--check",type=int,default=30)
     ap.add_argument("--exit-option",default=None,choices=["A","B","classic","moon"],
                     help="B/moon (default, Braham picked 2026-12-31: 25%%@3x,25%%@10x,50%% rides) or A/classic (original half-at-3x). New positions only unless --apply-exit-option-to-open.")
     ap.add_argument("--apply-exit-option-to-open",action="store_true",
